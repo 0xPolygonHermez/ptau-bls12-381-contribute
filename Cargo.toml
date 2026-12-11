@@ -1,0 +1,28 @@
+[package]
+name = "ptau-native"
+version = "0.1.0"
+edition = "2021"
+description = "Native powers-of-tau contribution for snarkjs ceremonies on BLS12-381"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+blst = "0.3.17"
+blake2 = "0.10"
+chacha20 = { version = "0.9", features = ["zeroize"] }
+zeroize = "1.8"
+libc = "0.2.191"
+getrandom = "0.4.4"
+# field arithmetic of the device code; its build script tells ours where the headers are
+sppark = { version = "0.1.16", optional = true }
+
+[features]
+# the CUDA backend: needs nvcc and the CUDA runtime
+gpu = ["dep:sppark"]
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+[profile.release]
+overflow-checks = true
