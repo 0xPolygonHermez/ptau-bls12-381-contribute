@@ -359,11 +359,14 @@ fn the_device_copy_of_the_scalars_is_erased() {
 }
 
 /// How many times 8 consecutive bytes of the process are, XORed with 0x5c, one of `pieces`.
-/// Memory that cannot be read is skipped: other tests map and unmap theirs meanwhile.
+/// Memory that cannot be read is skipped, a page at a time: other tests map and unmap theirs
+/// meanwhile, and a guard page can sit inside a readable mapping (glibc 2.43 makes the guard
+/// page of a thread stack that way), where it would otherwise hide the rest of its chunk.
 fn count_in_the_process(pieces: &std::collections::HashSet<u64>) -> usize {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let mut memory = std::fs::File::open("/proc/self/mem").unwrap();
+    let memory = std::fs::File::open("/proc/self/mem").unwrap();
     let mut buffer = vec![0u8; (1 << 20) + 7];
     let mut count = 0;
     for line in maps.lines() {
@@ -376,10 +379,21 @@ fn count_in_the_process(pieces: &std::collections::HashSet<u64>) -> usize {
         let (mut at, end) = (u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(end, 16).unwrap());
         while at < end {
             let length = ((end - at) as usize).min(buffer.len());
-            if memory.seek(SeekFrom::Start(at)).is_ok() && memory.read_exact(&mut buffer[..length]).is_ok() {
-                let hit = |window: &[u8]| pieces.contains(&(u64::from_le_bytes(window.try_into().unwrap()) ^ 0x5c5c_5c5c_5c5c_5c5c));
-                count += buffer[..length].windows(8).filter(|window| hit(window)).count();
+            let chunk = &mut buffer[..length];
+            if memory.read_exact_at(chunk, at).is_err() {
+                // again a page at a time, with zeros for the pages that cannot be read
+                let mut offset = 0;
+                while offset < length {
+                    let address = at + offset as u64;
+                    let next = (offset + (page - address % page) as usize).min(length);
+                    if memory.read_exact_at(&mut chunk[offset..next], address).is_err() {
+                        chunk[offset..next].fill(0);
+                    }
+                    offset = next;
+                }
             }
+            let hit = |window: &[u8]| pieces.contains(&(u64::from_le_bytes(window.try_into().unwrap()) ^ 0x5c5c_5c5c_5c5c_5c5c));
+            count += chunk.windows(8).filter(|window| hit(window)).count();
             at += 1 << 20;
         }
     }
