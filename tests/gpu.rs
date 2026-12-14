@@ -1,5 +1,7 @@
 //! The device against the CPU: for the same points and scalars, the same products byte for byte
 //! and the same refusals. A third multiplication, bit by bit on blst's additions, checks both.
+//! And the decoding of an import: for the same x, a y of the point the CPU decodes, and the same
+//! refusals.
 //!
 //! Run under the lock of the shared GPU: `flock /tmp/gpu.lock cargo test --release --features gpu --test gpu`.
 #![cfg(feature = "gpu")]
@@ -9,7 +11,7 @@ use blst::{
     blst_p2_affine, blst_p2_from_affine, blst_p2_to_affine,
 };
 use ptau_native::curve::{Group, PointError, Scalar, FR_BYTES, G1, G2};
-use ptau_native::gpu::Device;
+use ptau_native::gpu::{Device, Undecoded};
 use ptau_native::rng::Rng;
 
 const R_MINUS_1: &str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000";
@@ -591,4 +593,192 @@ fn a_defect_with_a_zero_imaginary_part_is_refused() {
     }
     assert_ne!(defect.l, [0; 6], "the point is off the curve");
     the_cpu_and_the_device_say_off_the_curve(blst_p2_affine { x, y: blst_fp2 { fp: [y0, y1] } });
+}
+
+/// The pair that `Device::decode` takes for a point: its x, and a y that is not zero, which
+/// the device must not read.
+fn x_alone<G: Group>(point: &G::Affine) -> G::Affine {
+    let mut c = vec![0u8; G::COORD];
+    G::to_c(point, &mut c);
+    let x_only = G::x_of_c(&c).unwrap().expect("not the point at infinity");
+    let (x, other) = (lem::<G>(&x_only), lem::<G>(&G::generator()));
+    G::from_lem(&[&x[..G::COORD], &other[G::COORD..]].concat()).unwrap()
+}
+
+/// What the CPU says of the points with this x.
+fn cpu_verdict<G: Group>(x_lem: &[u8]) -> Option<Undecoded> {
+    match G::point_with_x(x_lem, false) {
+        None => Some(Undecoded::NoSuchPoint),
+        Some(point) => G::validate(&point).err().map(|e| {
+            assert_eq!(e, PointError::NotInSubgroup);
+            Undecoded::NotInSubgroup
+        }),
+    }
+}
+
+/// The decoding of the device on the x of points of every kind and on x that no point has:
+/// the verdict of the CPU, one point at a time and in batches, and a y of the point.
+fn decoding_equals_the_cpu<G: Slow>(vectors_key: &str) {
+    let mut rng = rng(7);
+    let mut counter = 0u8;
+    let r = hex::decode(R).unwrap();
+    // (the pair sent, the point it stands for if there is one)
+    let mut cases: Vec<(String, G::Affine, Option<G::Affine>)> = Vec::new();
+    for i in 0..300 {
+        let point = *rng.point::<G>().point();
+        cases.push((format!("of the group {i}"), x_alone::<G>(&point), Some(point)));
+    }
+    for k in 1..=12u8 {
+        let point = slow_mul::<G>(&G::generator(), &[k]);
+        cases.push((format!("{k} times the generator"), x_alone::<G>(&point), Some(point)));
+    }
+    for i in 0..8 {
+        let point = curve_point::<G>(&mut counter);
+        cases.push((format!("on the curve {i}"), x_alone::<G>(&point), Some(point)));
+        let point = slow_mul::<G>(&point, &r);
+        cases.push((format!("r times a point of the curve {i}"), x_alone::<G>(&point), Some(point)));
+    }
+    let good = *rng.point::<G>().point();
+    for (order, cofactor) in G::SMALL_ORDERS {
+        let small = point_of_order::<G>(*order, cofactor, &mut counter);
+        cases.push((format!("order {order}"), x_alone::<G>(&small), Some(small)));
+        let sum = G::add(&good, &small);
+        cases.push((format!("a point of the group plus one of order {order}"), x_alone::<G>(&sum), Some(sum)));
+    }
+    // the 64 smallest x, with snarkjs's word on whether a point has each
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/snarkjs.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (mut with, mut without) = (0, 0);
+    for entry in v[vectors_key]["small_x"].as_array().unwrap() {
+        let x = hex::decode(entry["x"].as_str().unwrap()).unwrap();
+        let pair = G::x_of_c(&x).unwrap().unwrap();
+        let point = entry.get("points").map(|points| G::from_lem(&hex::decode(points[0]["lem"].as_str().unwrap()).unwrap()).unwrap());
+        with += usize::from(point.is_some());
+        without += usize::from(point.is_none());
+        cases.push((format!("small x {}", &entry["x"].as_str().unwrap()[2 * G::COORD - 4..]), pair, point));
+    }
+    assert!(with >= 16 && without >= 16);
+    // x = 0: in G1 the points of order 3
+    let zero = G::x_of_c(&vec![0u8; G::COORD]).unwrap().unwrap();
+    cases.push(("x = 0".into(), zero, G::point_with_x(&vec![0u8; G::COORD], false)));
+
+    let mut device = Device::open(512).unwrap();
+    let mut verdicts = Vec::new();
+    let (mut accepted, mut outside, mut no_point) = (0, 0, 0);
+    for (name, pair, point) in &cases {
+        let x = lem::<G>(pair)[..G::COORD].to_vec();
+        let expected = cpu_verdict::<G>(&x);
+        assert_eq!(expected == Some(Undecoded::NoSuchPoint), point.is_none(), "{}: {name}", G::NAME);
+        let mut sent = [*pair];
+        let refused = device.decode::<G>(&mut sent).unwrap();
+        assert_eq!(refused, expected.map(|why| (0, why)), "{}: {name}", G::NAME);
+        let returned = lem::<G>(&sent[0]);
+        assert_eq!(returned[..G::COORD], x, "{}: the x came back changed: {name}", G::NAME);
+        match point {
+            // the y of the point or of its opposite, in the subgroup or not
+            Some(point) => assert!(G::equal(&sent[0], point) || G::equal(&sent[0], &G::opposite(point)), "{}: {name}", G::NAME),
+            None => assert!(returned[G::COORD..].iter().all(|&b| b == 0), "{}: {name}", G::NAME),
+        }
+        match expected {
+            None => accepted += 1,
+            Some(Undecoded::NotInSubgroup) => outside += 1,
+            Some(Undecoded::NoSuchPoint) => no_point += 1,
+        }
+        verdicts.push(expected);
+    }
+    assert!(accepted >= 300 && outside >= 16 && no_point >= 16, "{}: {accepted} {outside} {no_point}", G::NAME);
+
+    // all at once: the lowest refused index, and every y as when alone
+    let pairs: Vec<G::Affine> = cases.iter().map(|case| case.1).collect();
+    let first_refused = verdicts.iter().position(Option::is_some).unwrap();
+    for start in [0, first_refused, first_refused + 1, 300, pairs.len() - 1] {
+        let mut sent = pairs[start..].to_vec();
+        let expected = verdicts[start..].iter().enumerate().find_map(|(i, verdict)| verdict.map(|why| (i, why)));
+        assert_eq!(device.decode::<G>(&mut sent).unwrap(), expected, "{}: from {start}", G::NAME);
+        for ((returned, (name, _, point)), i) in sent.iter().zip(&cases[start..]).zip(start..) {
+            if let Some(point) = point {
+                assert!(G::equal(returned, point) || G::equal(returned, &G::opposite(point)), "{}: {name} in a batch from {start} ({i})", G::NAME);
+            }
+        }
+    }
+    // only points of the group: nothing refused, and an empty batch
+    let mut sent = pairs[..300].to_vec();
+    assert_eq!(device.decode::<G>(&mut sent).unwrap(), None);
+    assert_eq!(device.decode::<G>(&mut []).unwrap(), None);
+    device.close().unwrap();
+}
+
+#[test]
+fn decoding_equals_the_cpu_in_g1() {
+    decoding_equals_the_cpu::<G1>("g1_outside");
+}
+
+#[test]
+fn decoding_equals_the_cpu_in_g2() {
+    decoding_equals_the_cpu::<G2>("g2_outside");
+}
+
+/// A decoding and a contribution on the same device, one after the other, do not disturb each
+/// other: they share its memory.
+#[test]
+fn a_decoding_between_two_batches_of_products() {
+    let mut rng = rng(11);
+    let points: Vec<blst_p2_affine> = (0..40).map(|_| *rng.point::<G2>().point()).collect();
+    let mut factors: Vec<Scalar> = Vec::new();
+    factors.resize_with(40, Scalar::zero);
+    for factor in &mut factors {
+        rng.scalar_into(factor);
+    }
+    let scalars = device_scalars(&factors);
+    let mut device = Device::open(64).unwrap();
+    let mut before = vec![G2::infinity(); 40];
+    assert_eq!(apply::<G2>(&mut device, &points, &scalars, &mut before).unwrap(), None);
+    let mut pairs: Vec<blst_p1_affine> = (0..64).map(|_| x_alone::<G1>(rng.point::<G1>().point())).collect();
+    assert_eq!(device.decode::<G1>(&mut pairs).unwrap(), None);
+    assert!(pairs.iter().all(|point| G1::validate(point).is_ok()));
+    let mut after = vec![G2::infinity(); 40];
+    assert_eq!(apply::<G2>(&mut device, &points, &scalars, &mut after).unwrap(), None);
+    for ((before, after), (point, factor)) in before.iter().zip(&after).zip(points.iter().zip(&factors)) {
+        assert!(G2::equal(before, after));
+        assert!(G2::equal(before, &G2::mul(&G2::validate(point).unwrap(), factor)));
+    }
+    device.close().unwrap();
+}
+
+/// The square root of the device in Fp2 has a branch of its own for a number that lies in Fp
+/// and is not a square there (it is one in Fp2). No point of a ceremony comes near it: these
+/// three x were computed for it, as cube roots of t - 4(1 + u) for t = 3, 5 and 12.
+#[test]
+fn the_decoding_of_an_x_whose_right_side_is_not_a_square_of_fp() {
+    let xs = [
+        (3, "1439bc8a2911c45dd26437acdeff9c324e2ec7c705733a9a410db4d642e3fa43220199efebfcda366231d318e666a984", "005d9abcc721f687b09c69a65c7c5766dfd6e122248d7db87d83d43ecc512c57847a0dd627cccea00cf6b1fc4e4b2017"),
+        (5, "1439bc8a2911c45dd26437acdeff9c324e2ec7c705733a9a410db4d642e3fa43220199efebfcda366231d318e666a984", "19a3772d725df0129a7f3e0fe6cf557084a06a62cef79506e9acfe622a5fc9cc9a31f2288987315fad084e03b1b48a94"),
+        (12, "1965da46c07d2865d1c48244b513c3b7ea54afdb8b89397fa3a9c7e913a21ac6ab2eb7fd34f42d46ae152bf15d5c9c8f", "04ce5068a3052dd7d19fff413bc7e81c493f03d94da6c2a19c395778c966934a0f0c7eb9ba3f29e68cefe51c4ea94b2a"),
+    ];
+    let mut device = Device::open(4).unwrap();
+    let mut pairs = Vec::new();
+    for (t, c1, c0) in xs {
+        let t: u8 = t;
+        let c = hex::decode(format!("{c1}{c0}")).unwrap();
+        let pair = G2::x_of_c(&c).unwrap().unwrap();
+        // the right side is t: its second half is zero, and t has no square root in Fp
+        let right = right_side(&pair.x);
+        let mut root = blst::blst_fp::default();
+        // SAFETY: both pointers are to initialized values of the type blst expects.
+        let is_square = unsafe { blst::blst_fp_sqrt(&mut root, &right.fp[0]) };
+        let mut halves = vec![0u8; 192];
+        G2::to_u(&blst_p2_affine { x: right, y: right }, &mut halves);
+        assert_eq!(halves[95], t);
+        assert!(halves[..95].iter().all(|&b| b == 0) && !is_square, "t = {t}");
+        let x = lem::<G2>(&pair)[..96].to_vec();
+        let point = G2::point_with_x(&x, false).expect("a number of Fp is a square in Fp2");
+        let expected = cpu_verdict::<G2>(&x);
+        let mut sent = [pair];
+        assert_eq!(device.decode::<G2>(&mut sent).unwrap(), expected.map(|why| (0, why)), "t = {t}");
+        assert!(G2::equal(&sent[0], &point) || G2::equal(&sent[0], &G2::opposite(&point)), "t = {t}");
+        pairs.push(pair);
+    }
+    pairs.push(x_alone::<G2>(&G2::generator()));
+    assert!(device.decode::<G2>(&mut pairs).unwrap().is_some_and(|(i, _)| i == 0));
+    device.close().unwrap();
 }

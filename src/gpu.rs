@@ -1,5 +1,6 @@
 //! The CUDA backend (docs/DESIGN.md, "The GPU backend"): the device validates points and multiplies
-//! them by their factors, one thread per point. The code that runs there is gpu/apply.cu.
+//! them by their factors, one thread per point; for an import, it finds the y of each x and
+//! validates the point. The code that runs there is gpu/apply.cu.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 
@@ -22,6 +23,7 @@ extern "C" {
         products: *mut c_void,
         status: *mut u8,
     ) -> c_int;
+    fn ptau_gpu_decode(context: *mut c_void, group: c_int, points: *mut c_void, n: usize, status: *mut u8) -> c_int;
     fn ptau_gpu_read_scalars(context: *mut c_void, out: *mut c_void) -> c_int;
     fn ptau_gpu_read_stacks(out: *mut u32, n: usize, write: c_int, value: u32) -> c_int;
     fn ptau_gpu_close(context: *mut c_void) -> c_int;
@@ -32,6 +34,7 @@ extern "C" {
 const STATUS_OK: u8 = 0;
 const STATUS_NOT_ON_CURVE: u8 = 1;
 const STATUS_NOT_IN_SUBGROUP: u8 = 2;
+const STATUS_NO_POINT: u8 = 3;
 const STATUS_UNWRITTEN: u8 = 0xff;
 
 /// A failure of the device or of its driver; never a statement about a point.
@@ -54,6 +57,15 @@ fn check(code: c_int) -> Result<(), Error> {
     // runtime for any code.
     let message = unsafe { CStr::from_ptr(ptau_gpu_error(code)) };
     Err(Error(format!("{} (CUDA error {code})", message.to_string_lossy())))
+}
+
+/// Why `Device::decode` refuses a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undecoded {
+    /// No point of the curve has this x.
+    NoSuchPoint,
+    /// The points with this x are not in the subgroup of order r.
+    NotInSubgroup,
 }
 
 /// Device memory for batches of up to `capacity` points.
@@ -84,6 +96,10 @@ pub(crate) enum Fault {
     AnotherY,
     /// This point is accepted, whatever it is.
     Accepted(usize),
+    /// This point is accepted, whatever it is, and comes back as it went.
+    AcceptedAsItIs(usize),
+    /// In a decoding: no point has the x of this one, whatever it is.
+    NoPoint(usize),
 }
 
 impl Device {
@@ -189,6 +205,11 @@ impl Device {
                     self.status[i] = STATUS_OK;
                     products[i] = G::generator();
                 }
+                Fault::AcceptedAsItIs(i) => {
+                    self.status[i] = STATUS_OK;
+                    products[i] = points[i];
+                }
+                Fault::NoPoint(_) => unreachable!("a fault of a decoding"),
             }
         }
         for (i, status) in self.status[..n].iter().enumerate() {
@@ -200,6 +221,62 @@ impl Device {
             }
         }
         Ok(infinity.map(|i| (i, PointError::Infinity)))
+    }
+
+    /// Gives every point, of which only the x counts, the y of a point of the curve with that
+    /// x, of either sign, and says whether that point is in the group. If any point is
+    /// refused, returns the lowest such index and the reason. The caller must ensure that
+    /// every x is smaller than p, as `Group::x_of_c` gives it, and must not believe a y that
+    /// it has not checked: see `import_response`.
+    pub fn decode<G: Group>(&mut self, points: &mut [G::Affine]) -> Result<Option<(usize, Undecoded)>, Error> {
+        let n = points.len();
+        assert!(n <= self.capacity);
+        // the device code takes points as blst stores them: two coordinates and nothing else
+        assert_eq!(std::mem::size_of::<G::Affine>(), G::POINT);
+        let group = (G::COORD / crate::curve::FP_BYTES) as c_int; // 1 or 2
+        self.status[..n].fill(STATUS_UNWRITTEN);
+        // SAFETY: the context is the one `open` returned and is not closed. The two buffers
+        // hold `n` points of this group and at least `n` bytes, the sizes the function reads
+        // and writes; `G::Affine` is plain data, valid for any bytes (`Group` is sealed).
+        let code = unsafe { ptau_gpu_decode(self.context, group, points.as_mut_ptr().cast(), n, self.status.as_mut_ptr()) };
+        check(code)?;
+        #[cfg(test)]
+        if let Some((batches, fault)) = self.fault {
+            self.fault = batches.checked_sub(1).map(|left| (left, fault));
+            match fault {
+                _ if batches > 0 => {}
+                Fault::WrongProductsBut(kept) => {
+                    for (i, point) in points.iter_mut().enumerate() {
+                        if i != kept {
+                            *point = G::generator();
+                        }
+                    }
+                }
+                Fault::Refused(i) => self.status[i] = STATUS_NOT_IN_SUBGROUP,
+                Fault::NoPoint(i) => self.status[i] = STATUS_NO_POINT,
+                Fault::NotRun(i) => self.status[i] = STATUS_UNWRITTEN,
+                Fault::WrongProductsFrom(from) => points.iter_mut().skip(from).for_each(|point| *point = G::generator()),
+                Fault::AnotherY => {
+                    let (mut generator, mut bytes) = (vec![0u8; G::POINT], vec![0u8; G::POINT]);
+                    G::to_u(&G::generator(), &mut generator);
+                    for point in points.iter_mut() {
+                        G::to_u(point, &mut bytes);
+                        bytes[G::COORD..].copy_from_slice(&generator[G::COORD..]);
+                        *point = G::from_u(&bytes).expect("two coordinates smaller than p");
+                    }
+                }
+                Fault::Accepted(i) | Fault::AcceptedAsItIs(i) => self.status[i] = STATUS_OK,
+            }
+        }
+        for (i, status) in self.status[..n].iter().enumerate() {
+            match *status {
+                STATUS_OK => {}
+                STATUS_NO_POINT => return Ok(Some((i, Undecoded::NoSuchPoint))),
+                STATUS_NOT_IN_SUBGROUP => return Ok(Some((i, Undecoded::NotInSubgroup))),
+                other => return Err(Error(format!("the device left status {other:#04x} for point {i}"))),
+            }
+        }
+        Ok(None)
     }
 
     /// The device's scalar buffer, for the test that it is erased.

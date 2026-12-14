@@ -23,7 +23,7 @@ pub const FP_BYTES: usize = 48;
 /// Bytes of an Fr number.
 pub const FR_BYTES: usize = 32;
 /// Bytes of the largest encoded point: a G2 point in LEM or U.
-const MAX_POINT: usize = 4 * FP_BYTES;
+pub(crate) const MAX_POINT: usize = 4 * FP_BYTES;
 
 /// p, big-endian.
 const P_BE: [u8; FP_BYTES] = [
@@ -57,6 +57,8 @@ pub enum EncodingError {
     Length,
     /// A coordinate is not smaller than p.
     NotCanonical,
+    /// A C encoding whose x is the x of no point of the curve.
+    NoSuchPoint,
 }
 
 /// Why a decoded point cannot be used as an input of a contribution.
@@ -350,6 +352,8 @@ pub trait Group: sealed::Sealed + Copy + Send + Sync + 'static {
     fn to_u(p: &Self::Affine, out: &mut [u8]);
     /// Whether y is negative in snarkjs's sense: the flag of the C encoding.
     fn y_is_negative(p: &Self::Affine) -> bool;
+    /// The point with the same x and the opposite y.
+    fn opposite(p: &Self::Affine) -> Self::Affine;
 
     /// The C encoding, `COORD` bytes.
     fn to_c(p: &Self::Affine, out: &mut [u8]) {
@@ -365,6 +369,29 @@ pub trait Group: sealed::Sealed + Copy + Send + Sync + 'static {
         if Self::y_is_negative(p) {
             out[0] |= 0x80; // p has 381 bits, so the three top bits of x are free
         }
+    }
+
+    /// The x of a C encoding, in a pair whose y is zero: not a point of the curve. `None` for
+    /// the point at infinity, which as in snarkjs the second bit alone makes.
+    fn x_of_c(bytes: &[u8]) -> Result<Option<Self::Affine>, EncodingError> {
+        check_len(bytes, Self::COORD)?;
+        if bytes[0] & 0x40 != 0 {
+            return Ok(None);
+        }
+        // x through the decoder of U, which refuses a coordinate that is not smaller than p
+        let mut u = [0u8; MAX_POINT];
+        u[..Self::COORD].copy_from_slice(bytes);
+        u[0] &= 0x7f;
+        Self::from_u(&u[..Self::POINT]).map(Some)
+    }
+
+    /// The point of a C encoding: the one with this x whose y has the sign of the top bit, or
+    /// the point at infinity.
+    fn from_c(bytes: &[u8]) -> Result<Self::Affine, EncodingError> {
+        let Some(x_only) = Self::x_of_c(bytes)? else { return Ok(Self::infinity()) };
+        let mut lem = [0u8; MAX_POINT];
+        Self::to_lem(&x_only, &mut lem[..Self::POINT]);
+        Self::point_with_x(&lem[..Self::COORD], bytes[0] & 0x80 != 0).ok_or(EncodingError::NoSuchPoint)
     }
 
     /// Checks that a decoded point can be the input of a contribution.
@@ -510,6 +537,13 @@ impl Group for G1 {
     fn y_is_negative(p: &blst_p1_affine) -> bool {
         fp_is_negative(&p.y)
     }
+
+    fn opposite(p: &blst_p1_affine) -> blst_p1_affine {
+        let mut y = fp_zero();
+        // SAFETY: both pointers are to initialized `blst_fp` values.
+        unsafe { blst_fp_cneg(&mut y, &p.y, true) };
+        blst_p1_affine { x: p.x, y }
+    }
 }
 
 /// The group of points of order r of the twisted curve y^2 = x^3 + 4(1 + u) over Fp2.
@@ -632,6 +666,13 @@ impl Group for G2 {
 
     fn y_is_negative(p: &blst_p2_affine) -> bool {
         fp2_is_negative(&p.y)
+    }
+
+    fn opposite(p: &blst_p2_affine) -> blst_p2_affine {
+        let mut y = blst_fp2 { fp: [fp_zero(), fp_zero()] };
+        // SAFETY: both pointers are to initialized `blst_fp2` values.
+        unsafe { blst_fp2_cneg(&mut y, &p.y, true) };
+        blst_p2_affine { x: p.x, y }
     }
 }
 

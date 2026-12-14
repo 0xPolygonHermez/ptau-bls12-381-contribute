@@ -2,7 +2,7 @@
 //! (tests/vectors/hash_states.json, written by tools/gen_hash_states.mjs).
 
 use blake2::{Blake2b512, Digest};
-use ptau_native::blake2b::{Blake2b, ResponseHash, UPDATE_BYTES};
+use ptau_native::blake2b::{Blake2b, ResponseHash, IMPORT_UPDATE_BYTES, UPDATE_BYTES};
 use serde_json::Value;
 
 fn vectors() -> Value {
@@ -79,6 +79,43 @@ fn response_of(updates: u64) {
 fn the_state_of_a_response_hash_is_the_state_of_snarkjs() {
     response_of(1);
     response_of(5);
+}
+
+/// The hash of an imported response is fed in other updates than the hash of a contribution:
+/// those of `snarkjs powersoftau import response`, section by section. The state is the one of
+/// the library of snarkjs however the points are handed over.
+#[test]
+fn the_state_of_the_hash_of_an_imported_response_is_the_state_of_snarkjs() {
+    let vectors = vectors();
+    assert_eq!(IMPORT_UPDATE_BYTES, 8_388_576, "the vectors were made for updates of this size");
+    let mut longer = 0;
+    for vector in vectors["imports"].as_array().unwrap() {
+        for piece in [48 * 5000, 96 * 87_381, 96 * 200_000] {
+            let mut response = ResponseHash::of_import(&[7u8; 64]);
+            let mut reference = Blake2b512::new();
+            reference.update([7u8; 64]);
+            let mut u = 0u64;
+            for section in vector["sections"].as_array().unwrap() {
+                let mut points = Vec::new();
+                for length in section.as_array().unwrap() {
+                    points.extend((0..length.as_u64().unwrap()).map(|i| (31 * i + u) as u8));
+                    u += 1;
+                }
+                longer += usize::from(points.len() > IMPORT_UPDATE_BYTES);
+                points.chunks(piece).for_each(|piece| response.points(piece));
+                response.end_section();
+                reference.update(&points);
+            }
+            let key = [9u8; 1152];
+            let (state, hash) = response.finish(&key);
+            assert_eq!(hex::encode(state), text(&vector["state"]), "pieces of {piece} bytes");
+            assert_eq!(hex::encode(hash), text(&vector["hash"]));
+            reference.update(key);
+            assert_eq!(hash[..], reference.finalize()[..], "the blake2 crate");
+        }
+    }
+    // the vectors do have sections that take more than one update
+    assert!(longer >= 9, "{longer}");
 }
 
 /// A response of a ceremony of 2^24 or more has over 2^32 bytes: the counts need their high

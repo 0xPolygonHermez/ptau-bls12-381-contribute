@@ -1,8 +1,9 @@
 [package]
 name = "ptau-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Native powers-of-tau contribution for snarkjs ceremonies on BLS12-381"
+rust-version = "1.88"
+description = "Native powers-of-tau contribution, challenge export and response import for snarkjs ceremonies on BLS12-381"
 license = "GPL-3.0-or-later"
 publish = false
 

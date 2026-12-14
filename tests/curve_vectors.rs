@@ -224,3 +224,150 @@ fn points_outside_the_group_g1() {
 fn points_outside_the_group_g2() {
     outside_points::<G2>(&vectors()["g2_outside"]);
 }
+
+/// The decoder of C on snarkjs's encodings of k*g, (r-k)*g and infinity: it gives the point, and
+/// with the sign bit flipped the opposite point, which is the other one of the pair.
+fn decoded_from_c<G: Group>(list: &Value) {
+    let entries = list.as_array().unwrap();
+    let all: Vec<Vec<u8>> = entries.iter().map(|entry| bytes(&entry["lem"])).collect();
+    for entry in entries {
+        let encoded = bytes(&entry["c"]);
+        let point = G::from_c(&encoded).unwrap();
+        assert_eq!(lem::<G>(&point), bytes(&entry["lem"]), "{} k = {}", G::NAME, entry["k"]);
+        if G::is_infinity(&point) {
+            assert_eq!(encoded[0], 0x40);
+            continue;
+        }
+        assert_eq!(G::y_is_negative(&point), encoded[0] & 0x80 != 0);
+        let mut flipped = encoded.clone();
+        flipped[0] ^= 0x80;
+        let opposite = lem::<G>(&G::from_c(&flipped).unwrap());
+        assert_eq!(opposite[..G::COORD], bytes(&entry["lem"])[..G::COORD]);
+        assert_ne!(opposite, bytes(&entry["lem"]));
+        assert!(all.contains(&opposite), "{} k = {}: the opposite point", G::NAME, entry["k"]);
+    }
+    // as in snarkjs, the second bit alone makes the point at infinity, whatever the other bits
+    for first in [0x40, 0x41, 0x7f, 0xc0, 0xff] {
+        let mut encoded = vec![0xff; G::COORD];
+        encoded[0] = first;
+        assert!(G::is_infinity(&G::from_c(&encoded).unwrap()), "{} first byte {first:#04x}", G::NAME);
+    }
+}
+
+#[test]
+fn decoded_from_c_g1() {
+    decoded_from_c::<G1>(&vectors()["g1_points"]);
+}
+
+#[test]
+fn decoded_from_c_g2() {
+    decoded_from_c::<G2>(&vectors()["g2_points"]);
+}
+
+/// The 64 smallest x, with snarkjs's word on whether a point has that x: where one has, each
+/// sign bit gives the point snarkjs encoded so, and where none has, the encoding is refused.
+fn small_x_from_c<G: Group>(v: &Value) {
+    let (mut with, mut without) = (0, 0);
+    for entry in v["small_x"].as_array().unwrap() {
+        let x = bytes(&entry["x"]);
+        let Some(points) = entry.get("points") else {
+            for flag in [0x00, 0x80] {
+                let mut encoded = x.clone();
+                encoded[0] |= flag;
+                assert_eq!(G::from_c(&encoded).err(), Some(EncodingError::NoSuchPoint), "{} x = {}", G::NAME, entry["x"]);
+            }
+            without += 1;
+            continue;
+        };
+        let points = points.as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        let flags: Vec<u8> = points.iter().map(|point| bytes(&point["c"])[0] & 0x80).collect();
+        assert_eq!(flags.iter().filter(|&&flag| flag != 0).count(), 1, "one point of each sign");
+        for point in points {
+            let encoded = bytes(&point["c"]);
+            assert_eq!(encoded[0] & 0x7f, x[0]);
+            assert_eq!(encoded[1..], x[1..]);
+            let decoded = G::from_c(&encoded).unwrap();
+            assert_eq!(lem::<G>(&decoded), bytes(&point["lem"]), "{} x = {}", G::NAME, entry["x"]);
+            assert!(G::is_on_curve(&decoded));
+            assert_eq!(c::<G>(&decoded), encoded);
+        }
+        with += 1;
+    }
+    assert!(with >= 16 && without >= 16, "{}: {with} x with points and {without} without", G::NAME);
+}
+
+#[test]
+fn small_x_from_c_g1() {
+    small_x_from_c::<G1>(&vectors()["g1_outside"]);
+}
+
+#[test]
+fn small_x_from_c_g2() {
+    small_x_from_c::<G2>(&vectors()["g2_outside"]);
+}
+
+/// Encodings in C that snarkjs reads and this decoder refuses: an x that is not reduced modulo
+/// p, in each number of x and with each sign bit, and a wrong length.
+#[test]
+fn encodings_in_c_that_are_not_canonical() {
+    let p_be = bytes(&vectors()["q"]);
+    let mut p_plus_1 = p_be.clone();
+    *p_plus_1.last_mut().unwrap() += 1;
+    let mut p_minus_1 = p_be.clone();
+    *p_minus_1.last_mut().unwrap() -= 1;
+    let mut all_bits = vec![0xff; 48];
+    all_bits[0] = 0x3f; // the largest x that the two flags leave room for
+
+    fn check<G: Group>(at: usize, bad: &[u8], below: &[u8]) {
+        let good = c::<G>(&G::generator());
+        for flag in [0x00, 0x80] {
+            let mut encoded = good.clone();
+            encoded[at..at + 48].copy_from_slice(bad);
+            encoded[0] |= flag;
+            assert_eq!(G::from_c(&encoded).err(), Some(EncodingError::NotCanonical), "{} number at {at}", G::NAME);
+            // p - 1 is a number of the field: a point has this x, or none has
+            encoded[at..at + 48].copy_from_slice(below);
+            encoded[0] |= flag;
+            assert!(matches!(G::from_c(&encoded), Ok(_) | Err(EncodingError::NoSuchPoint)), "{} number at {at}", G::NAME);
+        }
+    }
+    for bad in [&p_be, &p_plus_1, &all_bits] {
+        check::<G1>(0, bad, &p_minus_1);
+        check::<G2>(0, bad, &p_minus_1);
+    }
+    // the second number of an x of G2 has no flags: any 48 bytes can be there
+    for bad in [&p_be, &p_plus_1, &vec![0xff; 48]] {
+        check::<G2>(48, bad, &p_minus_1);
+    }
+    // the third bit is not a flag: with it the x of the generator is not smaller than p
+    let mut encoded = c::<G1>(&G1::generator());
+    encoded[0] |= 0x20;
+    assert_eq!(G1::from_c(&encoded).err(), Some(EncodingError::NotCanonical));
+
+    let g1 = c::<G1>(&G1::generator());
+    let g2 = c::<G2>(&G2::generator());
+    assert_eq!(G1::from_c(&g1[..47]).err(), Some(EncodingError::Length));
+    assert_eq!(G1::from_c(&g2).err(), Some(EncodingError::Length));
+    assert_eq!(G2::from_c(&g1).err(), Some(EncodingError::Length));
+    assert_eq!(G2::from_c(&[]).err(), Some(EncodingError::Length));
+}
+
+/// The x of a point of order 3 decodes to that point, which the validation then refuses: the
+/// decoder gives points of the curve, not of the group.
+#[test]
+fn a_decoded_point_can_be_outside_the_subgroup() {
+    let point = G1::from_c(&[0u8; 48]).unwrap(); // x = 0: (0, 2) or (0, -2)
+    assert!(G1::is_on_curve(&point));
+    assert_eq!(G1::validate(&point).err(), Some(PointError::NotInSubgroup));
+    fn outside<G: Group>(v: &Value) {
+        for point in v["on_curve_outside_subgroup"].as_array().unwrap() {
+            let encoded = c::<G>(&G::from_u(&bytes(point)).unwrap());
+            let decoded = G::from_c(&encoded).unwrap();
+            assert_eq!(u::<G>(&decoded), bytes(point));
+            assert_eq!(G::validate(&decoded).err(), Some(PointError::NotInSubgroup), "{}", G::NAME);
+        }
+    }
+    outside::<G1>(&vectors()["g1_outside"]);
+    outside::<G2>(&vectors()["g2_outside"]);
+}

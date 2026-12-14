@@ -478,7 +478,7 @@ fn recode_points<G: Group>(lem: &[u8], u: &mut [u8], threads: usize) -> io::Resu
 
 /// Adds to `hasher` the points of a section of the new file, in U. They are read back from the
 /// file, where they start at `at`, by a thread that works beside the hash.
-fn hash_section<G: Group>(file: &mut File, name: &str, at: u64, points: u64, hasher: &mut Blake2b512, threads: usize, chunk_points: usize) -> io::Result<()> {
+pub(crate) fn hash_section<G: Group>(file: &mut File, name: &str, at: u64, points: u64, hasher: &mut Blake2b512, threads: usize, chunk_points: usize) -> io::Result<()> {
     use std::sync::mpsc::{channel, sync_channel};
 
     let chunk = (chunk_points as u64).min(points) as usize;
@@ -531,11 +531,11 @@ fn hash_section<G: Group>(file: &mut File, name: &str, at: u64, points: u64, has
 }
 
 /// The old file, open, and what was read of it before its points.
-struct Old {
-    file: File,
-    ptau: Ptau,
+pub(crate) struct Old {
+    pub(crate) file: File,
+    pub(crate) ptau: Ptau,
     /// The hash of the response that its last contribution was.
-    last_response_hash: [u8; HASH_BYTES],
+    pub(crate) last_response_hash: [u8; HASH_BYTES],
 }
 
 /// Reads the points of `old` and writes the whole new file to `new`. The generator is wiped as
@@ -657,7 +657,7 @@ fn can_create_in(directory: &Path) -> io::Result<bool> {
     Ok(unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
 }
 
-fn open_old(old: &Path, new: &Path, name: Option<&str>) -> Result<Old, Error> {
+pub(crate) fn open_old(old: &Path, new: &Path, name: Option<&str>) -> Result<Old, Error> {
     if name.is_some_and(|name| !ptau::is_name(name)) {
         return Err(Error::Name);
     }
@@ -699,23 +699,23 @@ pub fn check_files(old: &Path, new: &Path, name: Option<&str>) -> Result<Checked
     Ok(Checked { prepared: ptau.prepared, records_bytes: ptau.records.len() })
 }
 
-fn contribute_cut(old: &Path, new: &Path, name: Option<&str>, rng: &mut Rng, cut: Cut, device: Option<&mut Device>) -> Result<PtauOutcome, Error> {
-    let mut old = open_old(old, new, name)?;
+/// Creates the file that `new` is written to until it is complete, `<new>.partial`. It is removed
+/// when the returned guard is dropped, until `finish_partial` renames it.
+pub(crate) fn create_partial(new: &Path) -> Result<(Partial, File), Error> {
     // `create_new` refuses a name that exists, so the file written to is never the old file,
     // nor a file reached through a link someone left under that name.
     let mut partial = Partial { path: partial_name(new), keep: true };
-    let mut output = match File::options().read(true).write(true).create_new(true).open(&partial.path) {
+    let output = match File::options().read(true).write(true).create_new(true).open(&partial.path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::PartialExists(partial.path.clone())),
         Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", partial.path.display())).into()),
     };
     partial.keep = false; // from here on the file is ours to remove
+    Ok((partial, output))
+}
 
-    let outcome = contribute_to(&mut old, &mut output, name, rng, cut, device);
-    drop(output);
-    wipe_stack();
-    let outcome = outcome?;
-
+/// Gives the complete file its name. If that fails the file is kept under its temporary name.
+pub(crate) fn finish_partial(partial: &mut Partial, new: &Path) -> Result<(), Error> {
     partial.keep = true; // complete: it is renamed, or kept under its temporary name
     if let Err(error) = std::fs::rename(&partial.path, new) {
         return Err(Error::Rename { partial: partial.path.clone(), error });
@@ -726,6 +726,19 @@ fn contribute_cut(old: &Path, new: &Path, name: Option<&str>, rng: &mut Rng, cut
         let directory = if directory.as_os_str().is_empty() { Path::new(".") } else { directory };
         let _ = File::open(directory).and_then(|d| d.sync_all());
     }
+    Ok(())
+}
+
+fn contribute_cut(old: &Path, new: &Path, name: Option<&str>, rng: &mut Rng, cut: Cut, device: Option<&mut Device>) -> Result<PtauOutcome, Error> {
+    let mut old = open_old(old, new, name)?;
+    let (mut partial, mut output) = create_partial(new)?;
+
+    let outcome = contribute_to(&mut old, &mut output, name, rng, cut, device);
+    drop(output);
+    wipe_stack();
+    let outcome = outcome?;
+
+    finish_partial(&mut partial, new)?;
     Ok(outcome)
 }
 

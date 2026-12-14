@@ -43,4 +43,26 @@ const responses = [1, 5, 8200].map((updates) => {
     return { updates, state, hash: hex(hash.digest()) };
 });
 
-fs.writeFileSync(outName, JSON.stringify({ source: "snarkjs 0.8.0, @noble/hashes 1.7.1", sequences, responses }) + "\n");
+// 3. A hash fed as `powersoftau import response` feeds the hash of a response: 64 bytes, then
+//    for each section updates of 8,388,576 bytes and a shorter one; the state, then the hash
+//    after 1152 more bytes. Byte i of update u, counted over all sections, is (31 i + u) mod 256.
+//    The last one ends as a response does, with one point of G2 after a longer section: its
+//    state tells this cut from longer and from shorter ones.
+const IMPORT_UPDATE = 8388576;
+const imports = [[[4800], [9600]], [[IMPORT_UPDATE, IMPORT_UPDATE, 48000], [IMPORT_UPDATE, 96000], [IMPORT_UPDATE]],
+    [[IMPORT_UPDATE, IMPORT_UPDATE, IMPORT_UPDATE, 48], [96]]].map((sections) => {
+    const hash = blake2b.create({ dkLen: 64 });
+    hash.update(new Uint8Array(64).fill(7));
+    let u = 0;
+    for (const length of sections.flat()) {
+        const update = new Uint8Array(length);
+        for (let i = 0; i < length; i++) update[i] = (31 * i + u) & 0xff;
+        hash.update(update);
+        u++;
+    }
+    const state = hex(toPartialHash(hash));
+    hash.update(new Uint8Array(1152).fill(9));
+    return { sections, state, hash: hex(hash.digest()) };
+});
+
+fs.writeFileSync(outName, JSON.stringify({ source: "snarkjs 0.8.0, @noble/hashes 1.7.1", sequences, responses, imports }) + "\n");

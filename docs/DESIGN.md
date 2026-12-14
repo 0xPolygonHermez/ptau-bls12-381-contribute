@@ -1,19 +1,25 @@
 # Design notes
 
-[SPEC.md](SPEC.md) specifies a contribution. This document describes how ptau-native
-computes one: the passes over the files, the two backends, the handling of secrets in
-memory and the tests. Nothing here changes the bytes of a file.
+[SPEC.md](SPEC.md) specifies a contribution and its two conversions. This document
+describes how ptau-native computes them: the passes over the files, the two backends, the
+handling of secrets in memory and the tests. Nothing here changes the bytes of a file.
 
-The program has two commands ([README](../README.md#the-two-commands)). Both draw the
-secrets the same way and validate and multiply the same points with the same code. They
-differ in the files around that work:
+The program has four commands ([README](../README.md#the-commands)).
+`powersoftau contribute` and `powersoftau challenge contribute` make a contribution. They
+draw the secrets the same way and validate and multiply the same points with the same code,
+and differ in the files around that work:
 
 | | `powersoftau contribute` | `powersoftau challenge contribute` |
 | --- | --- | --- |
-| Reads | the `.ptau` file of the ceremony | a challenge file that snarkjs exported from it |
-| Writes | the new `.ptau` file | a response file, which snarkjs imports |
+| Reads | the `.ptau` file of the ceremony | the challenge file exported from it |
+| Writes | the new `.ptau` file | a response file, to be imported |
 | Points in the files | LEM, both coordinates | U in, C (one coordinate) out |
 | Code | `src/contribute_ptau.rs`, `src/ptau.rs`, `src/blake2b.rs` | `src/contribute.rs` |
+
+`powersoftau export challenge` (`src/export_challenge.rs`) and `powersoftau import response`
+(`src/import_response.rs`) convert between those files and use no secret: the first writes
+the challenge file of a `.ptau` file, the second the new `.ptau` file from the old one and
+a response file.
 
 ## `powersoftau contribute`
 
@@ -64,12 +70,13 @@ that the new file does not have them.
 A `.ptau` file written by `powersoftau contribute` is the file of
 `snarkjs powersoftau contribute`. A response file written by
 `powersoftau challenge contribute` becomes a `.ptau` file through
-`snarkjs powersoftau import response`, which cuts the input of the response hash in other
-places. The two `.ptau` files hold the same points, the same public key and the same
-hashes, and `snarkjs powersoftau verify` treats them alike; from power 14 on they differ in
-16 bytes of the record, those of the unused part of the buffer. The same holds when both
-contributions are made with snarkjs. It matters for one thing only: the checksum of a
-`.ptau` file depends on the command that made the contribution.
+`powersoftau import response`, which cuts the input of the response hash in other places,
+as `snarkjs powersoftau import response` does. The two `.ptau` files hold the same points,
+the same public key and the same hashes, and `snarkjs powersoftau verify` treats them
+alike; from power 14 on they differ in 16 bytes of the record, those of the unused part of
+the buffer. The same holds when both contributions are made with snarkjs. It matters for
+one thing only: the checksum of a `.ptau` file depends on the command that made the
+contribution.
 
 ## `powersoftau challenge contribute`
 
@@ -79,18 +86,49 @@ and a difference stops the contribution: the response file would carry the hash 
 other than the one it was computed from. The points that are multiplied are the very bytes
 that were validated, in memory.
 
-## Both commands
+## `powersoftau export challenge`
+
+One pass over the five sections: the points are read in chunks, recoded from LEM to U by
+the worker threads, hashed by one thread and written. Recoding is the only arithmetic, so
+the time is that of the disk and of the hash, and `--gpu` is refused. Two checks end the
+pass ([SPEC §6.6](SPEC.md#66-powersoftau-export-challenge)): the hash of what was written
+must be the challenge hash that the `.ptau` file gives, and the five points that its last
+record keeps must be those of the file. If one fails, no challenge file is left.
+
+## `powersoftau import response`
+
+The old `.ptau` file gives its header and its records, and none of its points. What needs
+no point is checked first: the name, the files, the size of the response and its first 64
+bytes, which must be the challenge hash that the old file gives. Then the response is read
+once: one pass over the five sections decodes the points from C, validates them and writes
+them in LEM, and the response hash runs beside it over the bytes that were read. The state
+of that hash goes to the record, so it is the BLAKE2b of `src/blake2b.rs`, fed the calls
+that `snarkjs powersoftau import response` makes
+([SPEC §6.5](SPEC.md#65-the-state-of-the-response-hash)). The nine points of the public key
+are validated, and the key is copied to the record. A second pass reads the new file back
+for the next challenge hash, as in `powersoftau contribute`.
+
+Decoding a point costs a square root, and validating it the subgroup test: the two are the
+work of the import, and what `--gpu` hands to the GPU
+([An import with `--gpu`](#an-import-with---gpu)).
+
+A response is the work of someone else, and the ceremony continues from the new file: hence
+the validation, which snarkjs does not make at import. It is per point. Whether the
+response is a contribution to the challenge is the verifier's work
+([SPEC §6.7](SPEC.md#67-powersoftau-import-response)).
+
+## All commands
 
 Points are processed in chunks, by several threads. Whatever the number of threads, the
 error reported for a bad input file is that of the first bad point in file order. When a
-point is refused, products of other valid points of its chunk may already exist; they are
-discarded with the unfinished output. What always holds: no secret scalar is applied to a
-point that failed validation.
+point is refused in a contribution, products of other valid points of its chunk may already
+exist; they are discarded with the unfinished output. What always holds: no secret scalar
+is applied to a point that failed validation.
 
 The output is written under `<output>.partial` and renamed when it is complete
-([README](../README.md#use)). The `.partial` file is created only if no file has that name;
-the rename replaces a file that has the output name. If the rename fails, the complete file
-stays under the `.partial` name.
+([README](../README.md#all-commands)). The `.partial` file is created only if no file has
+that name; the rename replaces a file that has the output name. If the rename fails, the
+complete file stays under the `.partial` name.
 
 ## The CPU backend
 
@@ -104,18 +142,19 @@ blst's plain multiplication.
 ## The GPU backend
 
 Built with the `gpu` feature (it needs nvcc and the CUDA runtime), the program can hand the
-arithmetic to a GPU. The GPU does what `Group::validate` and `Group::mul` do on the CPU and
-must give the same answers: a product is returned in affine coordinates, which are unique,
-so equal points are equal bytes whatever happened inside. Either backend writes the same
-file, applies the same validation and reports the same first bad point.
+arithmetic to a GPU. In a contribution the GPU does what `Group::validate` and `Group::mul`
+do on the CPU, and in an import what `Group::from_c` and `Group::validate` do. It must give
+the same answers: a product is returned in affine coordinates, which are unique, so equal
+points are equal bytes whatever happened inside. Either backend writes the same file,
+applies the same validation and reports the same first bad point.
 
-Below, the host is the CPU and the memory of the machine. What goes to the GPU, per point:
-the point as blst stores it (affine, coordinates in Montgomery form, already known to be
-smaller than `p`), and its scalar as 32 bytes, least significant first, a number smaller
-than `r`. What comes back: the product in the same form and one status byte. The host
-decodes and encodes; the point at infinity is refused on the host.
+Below, the host is the CPU and the memory of the machine. In a contribution, what goes to
+the GPU, per point: the point as blst stores it (affine, coordinates in Montgomery form,
+already known to be smaller than `p`), and its scalar as 32 bytes, least significant first,
+a number smaller than `r`. What comes back: the product in the same form and one status
+byte. The host decodes and encodes; the point at infinity is refused on the host.
 
-One GPU thread per point (`gpu/apply.cu`):
+One GPU thread per point (`gpu/apply.cu`), in a contribution:
 
 1. The curve equation. A point that fails it is refused and no scalar is applied to it.
 2. The subgroup, by the definition: `r` times the point must be the point at infinity.
@@ -139,12 +178,12 @@ decoded and scalars it has computed.
 
 ### A contribution with `--gpu`
 
-Both commands read, hash and write their files in the same order as on the CPU, in chunks
-of 2^20 points. Per chunk the host decodes the points (encoding errors are found here, as
-is the point at infinity), the GPU validates and multiplies them, and the host encodes the
-products. The GPU only gets the points before the first one that does not decode, and
-reports the lowest index it refuses, so the error for a bad input file is the same as
-without the GPU.
+`powersoftau contribute` and `powersoftau challenge contribute` read, hash and write their
+files in the same order as on the CPU, in chunks of 2^20 points. Per chunk the host decodes
+the points (encoding errors are found here, as is the point at infinity), the GPU validates
+and multiplies them, and the host encodes the products. The GPU only gets the points before
+the first one that does not decode, and reports the lowest index it refuses, so the error
+for a bad input file is the same as without the GPU.
 
 The GPU would wait while the host works, so within a section three threads share the steps
 of a chunk: one reads, hashes and decodes the chunk that comes next, one owns the GPU,
@@ -156,12 +195,12 @@ it needs more memory ([README](../README.md#hardware-requirements)). The second 
 `powersoftau contribute`, over the new file, does not use the GPU.
 
 A file does not say where it was computed, so the library reports it: the value that a
-contribution returns (`Outcome`, `PtauOutcome`) has a field `device_points`, the number of
-points that went through the GPU, all of them with `--gpu` and none without, and the
-program prints it with `-v` when it is not zero. The program never changes backend on its own:
-without a usable GPU, `--gpu` fails before the contributor is asked for the random text.
-The memory of the GPU is freed after the output is complete; a failure to free it is a
-warning.
+contribution or an import returns (`Outcome`, `PtauOutcome`) has a field `device_points`,
+the number of points of the sections that went through the GPU, all of them with `--gpu`
+and none without, and the program prints it with `-v` when it is not zero. The program
+never changes backend on its own: without a usable GPU, `--gpu` fails before the
+contributor is asked for the random text, and in an import before a point is read. The
+memory of the GPU is freed after the output is complete; a failure to free it is a warning.
 
 ### The spot check
 
@@ -178,6 +217,40 @@ The check is a sample, not a proof: one wrong product is noticed with probabilit
 The same holds for input validation: with `--gpu` the curve equation and the subgroup are
 checked by the GPU, and by the CPU only for the points it computes again. The contribution
 must still be verified.
+
+### An import with `--gpu`
+
+Per chunk of 2^20 - 1 points the host reads the bytes, hashes them and takes the `x` of
+every point, which it checks to be smaller than `p`; the point at infinity is refused here.
+The GPU gets each `x` and, one thread per point:
+
+1. The `y`: a square root of `x^3 + b`. In Fp it is the power `(p + 1) / 4`. In Fp2 it
+   takes one or two powers, of exponents `(p - 3) / 4` and `(p - 1) / 2`. The root is
+   squared and compared with `x^3 + b`: when they differ, no point has this `x`.
+2. The subgroup, as in a contribution: `r` times the point must be the point at infinity.
+
+What comes back is the `y` and one status byte. The GPU returns either of the two roots: the
+host negates a `y` whose sign is not that of the sign bit of C, and writes the point in
+LEM.
+
+The CPU then checks what will be written, from the bytes: each point is read back from its
+LEM bytes, must have coordinates smaller than `p`, must be on the curve, and its C encoding
+must be the bytes of the response. C has one encoding per point, so a point that passes is
+the point that the response holds, whatever the GPU computed. The subgroup is the one
+answer that rests on the GPU, and it is sampled as in a contribution: the CPU validates one
+point in 1024 of every chunk, 1024 apart from a position drawn at random. A point that the
+GPU refuses is decoded and validated again on the CPU, which must refuse it for the same
+reason; any difference stops the import as a fault of the GPU, and no output is left.
+
+With every chunk the GPU also gets a point of the curve that is outside the subgroup, which
+the CPU finds and tests itself. The GPU must refuse it, and for that reason: if it does
+not, the import stops as a fault of the GPU. This shows, in every chunk, that the GPU can
+still refuse; it does not show that it tested each point, which an import without `--gpu`
+does on the CPU.
+
+The steps of a chunk run one after another, without the three threads of a contribution.
+The public key is validated on the CPU, and the second pass, over the new file, does not
+use the GPU.
 
 ## Secrets in memory
 
@@ -215,6 +288,9 @@ GPU are overwritten after every chunk, whether its points were accepted or not. 
 thread reads the bits of its scalar from the buffer on the GPU and keeps no copy among its
 own variables.
 
+`powersoftau export challenge` and `powersoftau import response` use no secret: they draw
+no randomness, apply none of these protections, and send no scalar to the GPU.
+
 ### Limits
 
 - The CPU backend multiplies with blst's routine, which is constant-time by design; this
@@ -235,20 +311,32 @@ The [README](../README.md#how-it-is-tested) says what is tested and how to run t
 The files:
 
 - **Against snarkjs.** `tests/ptau` holds `.ptau` files that snarkjs wrote with its
-  randomness fixed: new ceremonies, chains of contributions, a beacon, a prepared file.
-  `tests/oracle` holds challenge files and the response files snarkjs wrote for them.
+  randomness fixed (new ceremonies, chains of contributions, a beacon, a prepared file,
+  imported responses) and challenge files that it exported from them. `tests/oracle` holds
+  challenge files and the response files snarkjs wrote for them.
   `tests/vectors` holds encodings, random draws and key pairs dumped from snarkjs, and
-  states of its hash library after sequences of calls, one of them past 2^32 bytes.
+  states of its hash library after sequences of calls, one of them past 2^32 bytes, and
+  after the calls of an import.
   [SPEC §9](SPEC.md#9-test-vectors) describes these files. The same comparison passes on
   larger `.ptau` files, up to power 18, which are not in the repository
-  (`tools/gen_ptau_fixtures.sh` makes them). The program itself, with the randomness of the
-  system replaced by that of the fixtures, must write their bytes too
-  (`tests/cli_ptau.rs`). The BLAKE2b of `src/blake2b.rs` is checked against the `blake2`
-  crate for every cut of the input.
-- **GPU against CPU.** `tests/gpu.rs` compares the two backends, and both with a third
-  multiplication made of blst's plain additions. The unit tests of `src/contribute.rs` and
-  `src/contribute_ptau.rs` make the GPU fail on purpose in any chunk: wrong products, a
-  wrong coordinate, valid points refused, bad points accepted, points skipped.
+  (`tools/gen_ptau_fixtures.sh` makes them). `powersoftau export challenge` and
+  `powersoftau import response` are compared with the challenge files and the imported
+  `.ptau` files of the same directories (`tests/export_import.rs`,
+  `tests/cli_export_import.rs`). The program itself, with the randomness of the system
+  replaced by that of the fixtures, must write their bytes too (`tests/cli_ptau.rs`). The
+  BLAKE2b of `src/blake2b.rs` is checked against the `blake2` crate for every cut of the
+  input.
+- **Bad input.** `tests/negative.rs`, `tests/ptau_negative.rs` and
+  `tests/export_import_negative.rs` change files that are right, one thing at a time, and
+  ask for the refusal, its position and its reason, and for a directory without a new file.
+- **GPU against CPU.** `tests/gpu.rs` compares the two backends: products, also with a
+  third multiplication made of blst's plain additions, and decoded points, among them
+  values of `x` that no point has. The unit tests of `src/contribute.rs`,
+  `src/contribute_ptau.rs` and `src/import_response.rs` make the GPU fail on purpose in any
+  chunk: wrong products, a wrong coordinate, valid points refused, bad points accepted,
+  points skipped, and in any chunk of an import the point that must be refused accepted.
+  The unit tests of `src/import_response.rs` and `src/export_challenge.rs` also cut the
+  work of the CPU into chunks of a few points.
 - **Secrets.** `tests/residue.rs` searches the memory of the process for 8 consecutive
   bytes of any secret after a contribution, and `tests/gpu.rs` reads back the host buffer,
   the buffer on the GPU and the memory of the GPU threads, and searches every readable
