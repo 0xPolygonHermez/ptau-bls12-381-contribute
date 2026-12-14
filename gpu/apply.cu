@@ -1,6 +1,7 @@
 // Device side of a contribution (docs/DESIGN.md, "The GPU backend"): each thread takes one point,
 // checks that it is on the curve and in the subgroup of order r, multiplies it by its factor and
-// returns the product in affine coordinates.
+// returns the product in affine coordinates. And of the import of a response: each thread takes
+// the x of one point, finds a y for it and checks that the point is in the subgroup.
 //
 // Only the arithmetic of Fp comes from sppark (addition, subtraction, multiplication, squaring).
 // Nothing here uses a routine of sppark that pairs neighbouring threads, as its inversion does:
@@ -13,7 +14,7 @@
 #include <new>
 #include <ff/bls12-381.hpp>
 
-enum : uint8_t { STATUS_OK = 0, STATUS_NOT_ON_CURVE = 1, STATUS_NOT_IN_SUBGROUP = 2, STATUS_UNWRITTEN = 0xff };
+enum : uint8_t { STATUS_OK = 0, STATUS_NOT_ON_CURVE = 1, STATUS_NOT_IN_SUBGROUP = 2, STATUS_NO_POINT = 3, STATUS_UNWRITTEN = 0xff };
 
 #ifdef __CUDA_ARCH__
 namespace {
@@ -88,6 +89,48 @@ __device__ __noinline__ fp2_t f_inverse(const fp2_t& a) {
 DEVICE void f_set_b(fp2_t& b) {
     f_set_b(b.c0);
     b.c1 = b.c0;
+}
+
+// ---- Square roots ------------------------------------------------------------------------------
+
+// a^(p >> shift), for shift 1 or 2: a^((p-1)/2) or a^((p-3)/4), since p = 3 mod 4. The exponent
+// is public and the same in every thread.
+template<class F> __device__ __noinline__ F f_power_of_p_shifted(const F& a, int shift) {
+    F r;
+    f_set_one(r);
+    for (int i = 380; i >= shift; i--) {
+        r = f_sqr(r);
+        if ((device::BLS12_381_P[i >> 5] >> (i & 31)) & 1) r = f_mul(r, a);
+    }
+    return r;
+}
+
+// A square root of a, if it has one: a^((p+1)/4), whose square is a a^((p-1)/2) = a or -a.
+// Returns whether `root` is one.
+DEVICE bool f_sqrt(fp_t& root, const fp_t& a) {
+    root = f_mul(a, f_power_of_p_shifted(a, 2));
+    return f_is_zero(f_sub(f_sqr(root), a));
+}
+
+// The same in Fp2. With alpha = a^((p-1)/2), the square of x0 = a^((p+1)/4) is alpha a. If
+// alpha = -1, (u x0)^2 = a. Otherwise, for a square a, alpha^p = 1 / alpha, and with
+// b = (1 + alpha)^((p-1)/2), b^2 = (1 + alpha^p) / (1 + alpha) = 1 / alpha: (b x0)^2 = a.
+// Whatever a is, the root is believed only because its square is a.
+__device__ __noinline__ bool f_sqrt(fp2_t& root, const fp2_t& a) {
+    fp2_t a1 = f_power_of_p_shifted(a, 2);
+    fp2_t x0 = f_mul(a1, a);
+    fp2_t alpha = f_mul(a1, x0);
+    fp2_t one;
+    f_set_one(one);
+    fp2_t next = f_add(alpha, one);
+    if (f_is_zero(next)) {
+        fp_t zero;
+        zero.zero();
+        root = {f_sub(zero, x0.c1), x0.c0}; // u x0
+    } else {
+        root = f_mul(f_power_of_p_shifted(next, 1), x0);
+    }
+    return f_is_zero(f_sub(f_sqr(root), a));
 }
 
 // ---- Points ------------------------------------------------------------------------------------
@@ -214,8 +257,44 @@ DEVICE void apply(const affine_t<F>* points, const uint32_t* scalars, affine_t<F
     status[i] = verdict;
 }
 
+// The work of one thread of a decoding: a y of a point of the curve with the x of point i, if
+// there is one, and whether that point is in the subgroup. The other point with this x is its
+// opposite, which is in the subgroup or out of it with it.
+template<class F>
+DEVICE void decode(affine_t<F>* points, uint8_t* status, size_t i) {
+    affine_t<F> q;
+    q.x = points[i].x;
+    F b;
+    f_set_b(b);
+    uint8_t verdict = STATUS_OK;
+    if (!f_sqrt(q.y, f_add(f_mul(f_sqr(q.x), q.x), b))) {
+        verdict = STATUS_NO_POINT;
+        f_set_zero(q.y);
+    } else {
+        point_t<F> t;
+        multiply(t, q, device::BLS12_381_r);
+        if (!is_infinity(t)) verdict = STATUS_NOT_IN_SUBGROUP;
+    }
+    points[i].y = q.y;
+    status[i] = verdict;
+}
+
 } // namespace
 #endif // __CUDA_ARCH__
+
+__global__ void decode_g1(void* points, uint8_t* status, uint32_t n) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) decode((affine_t<fp_t>*)points, status, i);
+#endif
+}
+
+__global__ void decode_g2(void* points, uint8_t* status, uint32_t n) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) decode((affine_t<fp2_t>*)points, status, i);
+#endif
+}
 
 __global__ void apply_g1(const void* points, const uint32_t* scalars, void* products, uint8_t* status, uint32_t n) {
 #ifdef __CUDA_ARCH__
@@ -325,6 +404,31 @@ int ptau_gpu_apply(void* context, int group, const void* points, size_t n, void*
     if (erased == cudaSuccess) erased = cudaDeviceSynchronize();
     if (e == cudaSuccess) e = erased;
     if (e == cudaSuccess) e = cudaMemcpy(products, c->products, n * point_bytes(group), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(status, c->status, n, cudaMemcpyDeviceToHost);
+    return e;
+}
+
+// Takes `n` points of group 1 or 2 of which only the x counts, smaller than p, and gives each
+// the y of a point of the curve with that x, of either sign. `status[i]` says whether point i
+// is in the subgroup, or that no point has its x: its y is then zero. No scalar is involved.
+int ptau_gpu_decode(void* context, int group, void* points, size_t n, uint8_t* status) {
+    context_t* c = (context_t*)context;
+    if ((group != 1 && group != 2) || n > c->capacity || n > UINT32_MAX) return cudaErrorInvalidValue;
+    if (n == 0) return cudaSuccess;
+    cudaError_t e = cudaMemcpy(c->points, points, n * point_bytes(group), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = cudaMemset(c->status, STATUS_UNWRITTEN, n); // a thread that does not run is noticed
+    if (e == cudaSuccess) {
+        unsigned blocks = (unsigned)((n + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK);
+        if (group == 1) {
+            decode_g1<<<blocks, THREADS_PER_BLOCK>>>(c->points, c->status, (uint32_t)n);
+        } else {
+            decode_g2<<<blocks, THREADS_PER_BLOCK>>>(c->points, c->status, (uint32_t)n);
+        }
+        e = cudaGetLastError();
+        cudaError_t finished = cudaDeviceSynchronize();
+        if (e == cudaSuccess) e = finished;
+    }
+    if (e == cudaSuccess) e = cudaMemcpy(points, c->points, n * point_bytes(group), cudaMemcpyDeviceToHost);
     if (e == cudaSuccess) e = cudaMemcpy(status, c->status, n, cudaMemcpyDeviceToHost);
     return e;
 }

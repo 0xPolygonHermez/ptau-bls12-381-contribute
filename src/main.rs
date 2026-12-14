@@ -1,4 +1,4 @@
-//! Command line: the commands and options of snarkjs for the step this program implements.
+//! Command line: the commands and options of snarkjs for the steps this program implements.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,11 @@ use ptau_native::contribute::{self, contribute, Outcome};
 #[cfg(feature = "gpu")]
 use ptau_native::contribute_ptau::contribute_ptau_on_gpu;
 use ptau_native::contribute_ptau::{check_files, contribute_ptau, PtauOutcome};
+use ptau_native::export_challenge::{export_challenge, Exported};
 use ptau_native::format;
+use ptau_native::import_response::import_response;
+#[cfg(feature = "gpu")]
+use ptau_native::import_response::import_response_on_gpu;
 use ptau_native::keypair::HASH_BYTES;
 use ptau_native::log::{self, Level};
 use ptau_native::rng::Rng;
@@ -32,23 +36,38 @@ Usage:
   ptau-native powersoftau challenge contribute <curve> <challenge> [response] [options]
   ptau-native ptcc <curve> <challenge> [response] [options]
 
-    Contributes to a challenge file exported by `snarkjs powersoftau export challenge` and
-    writes the response file that `snarkjs powersoftau import response` reads. The curve must
-    be bls12381. Without a response name, `.response` replaces the extension of the challenge
-    name.
+    Contributes to a challenge file, which `powersoftau export challenge` writes, and writes
+    the response file that `powersoftau import response` reads. The curve must be bls12381.
+    Without a response name, `.response` replaces the extension of the challenge name.
+
+  ptau-native powersoftau export challenge <powersoftau.ptau> [challenge] [options]
+  ptau-native ptec <powersoftau.ptau> [challenge] [options]
+
+    Writes the challenge file of a `.ptau` file, as `snarkjs powersoftau export challenge`
+    does. Without a name, the file is `challenge`.
+
+  ptau-native powersoftau import response <powersoftau.ptau> <response> <new_powersoftau.ptau> [options]
+  ptau-native ptir <powersoftau.ptau> <response> <new_powersoftau.ptau> [options]
+
+    Writes the new `.ptau` file from the old one and a response file, as
+    `snarkjs powersoftau import response` does, after validating every point of the
+    response. It does not verify the contribution: run `snarkjs powersoftau verify` on the
+    new file.
 
 Options:
-  -n=<name>, --name=<name>      (.ptau files only) a name for the contribution, written in the
-                                new file: 1 to 64 characters (most emoji count as two)
-  -e=<text>, --entropy=<text>   a text of your choice, used as extra randomness. Leave the
-                                option out and the program asks you to type the text, which
-                                is safer: an option stays visible in the process list and in
-                                the shell history
+  -n=<name>, --name=<name>      (new .ptau files only) a name for the contribution, written in
+                                the new file: 1 to 64 characters (most emoji count as two)
+  -e=<text>, --entropy=<text>   (contributions only) a text of your choice, used as extra
+                                randomness. Leave the option out and the program asks you to
+                                type the text, which is safer: an option stays visible in the
+                                process list and in the shell history
   -t=<n>, --threads=<n>         worker threads (default: all the processors)
-  -v, --verbose                 print the progress, and more about the contribution
-  --allow-swap                  run even if secrets could be written to swap space
-  --gpu                         validate and multiply the points on the GPU (a build with the
-                                `gpu` feature); the file written is the same file
+  -v, --verbose                 print the progress, and more about what was done
+  --allow-swap                  (contributions only) run even if secrets could be written to
+                                swap space
+  --gpu                         validate the points on the GPU, and multiply them there in a
+                                contribution (a build with the `gpu` feature); the file
+                                written is the same file
   -h, --help                    this text";
 
 /// A hash as snarkjs prints it: four lines of four groups of eight hexadecimal digits.
@@ -331,6 +350,96 @@ fn run_contribute_ptau(old: &Path, new: &Path, mut options: Options, threads: us
     printed
 }
 
+/// The two commands that make no secret take none of the options about secrets.
+fn no_secret_options(options: &Options, command: &str) -> Result<(), String> {
+    if options.entropy.is_some() || options.allow_swap {
+        return Err(format!("`{command}` uses no secret: it takes neither a random text nor --allow-swap"));
+    }
+    Ok(())
+}
+
+/// What an export prints when it succeeds: the two hashes that snarkjs prints.
+fn report_export(exported: &Exported, challenge: &Path) -> String {
+    let mut report = Report(String::new());
+    report.more(format_args!("Power: {}", exported.power));
+    report.more(format_args!("Contributions: {}", exported.contributions));
+    report.hash("Last Response Hash", &exported.last_response_hash);
+    report.hash("New Challenge Hash", &exported.challenge_hash);
+    report.more(format_args!("Challenge written to {}", challenge.display()));
+    report.0
+}
+
+fn run_export(old: &Path, challenge: &Path, options: Options, threads: usize) -> Result<(), String> {
+    no_secret_options(&options, "powersoftau export challenge")?;
+    if options.gpu {
+        return Err("`powersoftau export challenge` has no arithmetic for a GPU: run it without --gpu".into());
+    }
+    if options.name.is_some() {
+        return Err("a challenge file has no place for a name".into());
+    }
+    // a file or a name that cannot be used is refused before the work, not after it
+    check_files(old, challenge, None).map_err(|e| match e {
+        contribute::Error::Ptau(_) => format!("{}: {e}", old.display()),
+        _ => e.to_string(),
+    })?;
+    let exported = export_challenge(old, challenge, threads).map_err(|e| match e {
+        contribute::Error::Ptau(_) | contribute::Error::Point { .. } | contribute::Error::ChallengeMismatch => format!("{}: {e}", old.display()),
+        _ => e.to_string(),
+    })?;
+    io::stdout()
+        .write_all(report_export(&exported, challenge).as_bytes())
+        .map_err(|e| format!("the challenge was written to {}, but its hashes could not be printed: {e}", challenge.display()))
+}
+
+/// What an import prints when it succeeds: the two hashes that snarkjs prints.
+fn report_import(outcome: &PtauOutcome, new: &Path) -> String {
+    let mut report = Report(String::new());
+    report.more(format_args!("Power: {}", outcome.power));
+    report.more(format_args!("Contribution: #{}", outcome.contributions));
+    report.hash("Contribution Response Hash imported", &outcome.response_hash);
+    report.hash("Next Challenge Hash", &outcome.next_challenge_hash);
+    if outcome.device_points != 0 {
+        report.more(format_args!("Points validated by the GPU: {}", outcome.device_points));
+    }
+    report.more(format_args!("New file written to {}", new.display()));
+    report.0
+}
+
+fn run_import(old: &Path, response: &Path, new: &Path, options: Options, threads: usize) -> Result<(), String> {
+    no_secret_options(&options, "powersoftau import response")?;
+    if options.gpu && !cfg!(feature = "gpu") {
+        return Err("this program was built without the GPU backend (build it with `--features gpu`)".into());
+    }
+    let name = options.name.as_deref();
+    #[cfg(feature = "gpu")]
+    let mut device = if options.gpu { Some(contribute::open_gpu().map_err(|e| e.to_string())?) } else { None };
+    // a file or a name that cannot be used is refused before the work, not after it
+    check_files(old, new, name).map_err(|e| match e {
+        contribute::Error::Ptau(_) => format!("{}: {e}", old.display()),
+        _ => e.to_string(),
+    })?;
+    #[cfg(feature = "gpu")]
+    let outcome = match device.as_mut() {
+        Some(device) => import_response_on_gpu(old, response, new, name, threads, device),
+        None => import_response(old, response, new, name, threads),
+    };
+    #[cfg(not(feature = "gpu"))]
+    let outcome = import_response(old, response, new, name, threads);
+    let outcome = outcome.map_err(|e| match e {
+        contribute::Error::Ptau(_) => format!("{}: {e}", old.display()),
+        contribute::Error::Point { .. } | contribute::Error::ResponseSize { .. } | contribute::Error::OtherChallenge => format!("{}: {e}", response.display()),
+        _ => e.to_string(),
+    })?;
+    let printed = io::stdout()
+        .write_all(report_import(&outcome, new).as_bytes())
+        .map_err(|e| format!("the new file was written to {}, but its hashes could not be printed: {e}", new.display()));
+    #[cfg(feature = "gpu")]
+    if let Some(Err(e)) = device.map(|device| device.close()) {
+        warn(format_args!("WARNING: the new file is complete, but the memory of the GPU could not be freed: {e}"));
+    }
+    printed
+}
+
 fn run() -> Result<(), String> {
     let mut arguments = Vec::new();
     for argument in std::env::args_os().skip(1) {
@@ -351,6 +460,15 @@ fn run() -> Result<(), String> {
     let (curve, challenge, response) = match names[..] {
         ["powersoftau", "contribute", old, new] | ["ptc", old, new] => {
             return run_contribute_ptau(Path::new(old), Path::new(new), options, threads);
+        }
+        ["powersoftau", "export", "challenge", old] | ["ptec", old] => {
+            return run_export(Path::new(old), Path::new("challenge"), options, threads);
+        }
+        ["powersoftau", "export", "challenge", old, challenge] | ["ptec", old, challenge] => {
+            return run_export(Path::new(old), Path::new(challenge), options, threads);
+        }
+        ["powersoftau", "import", "response", old, response, new] | ["ptir", old, response, new] => {
+            return run_import(Path::new(old), Path::new(response), Path::new(new), options, threads);
         }
         ["powersoftau", "challenge", "contribute", curve, challenge] | ["ptcc", curve, challenge] => (curve, challenge, None),
         ["powersoftau", "challenge", "contribute", curve, challenge, response] | ["ptcc", curve, challenge, response] => {

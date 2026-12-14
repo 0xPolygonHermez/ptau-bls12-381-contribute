@@ -143,9 +143,28 @@ for (const [name, G] of [["g1_outside", G1], ["g2_outside", G2]]) {
         if (!F.isSquare(x3b)) continue;
         outside.push(uncompressed(x, F.sqrt(x3b)));
     }
+    // the 64 smallest x: x as U writes it, and when x^3 + b is a square, the two points with
+    // that x in LEM and in C; no point has the other x
+    const small_x = [];
+    for (let k = 1; k <= 64; k++) {
+        const x = small(k);
+        const x3b = F.add(F.mul(F.square(x), x), G.b);
+        const entry = { x: uncompressed(x, F.zero).slice(0, 2 * n) };
+        if (F.isSquare(x3b)) {
+            const y = F.sqrt(x3b);
+            entry.points = [y, F.neg(y)].map((y) => {
+                const P = new Uint8Array(2 * n); P.set(x, 0); P.set(y, n);
+                const lem = new Uint8Array(2 * n), c = new Uint8Array(n);
+                G.toRprLEM(lem, 0, P); G.toRprCompressed(c, 0, P);
+                return { lem: hex(lem), c: hex(c) };
+            });
+        }
+        small_x.push(entry);
+    }
     const g = G.toAffine(G.g);
     out[name] = { on_curve_outside_subgroup: outside,
-        off_curve_scaled_generator: uncompressed(scale(4, g.slice(0, n)), scale(8, g.slice(n))) };
+        off_curve_scaled_generator: uncompressed(scale(4, g.slice(0, n)), scale(8, g.slice(n))),
+        small_x };
 }
 
 fs.writeFileSync(outName, JSON.stringify(out, null, 1));

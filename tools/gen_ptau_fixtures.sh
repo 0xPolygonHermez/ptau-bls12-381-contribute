@@ -5,11 +5,13 @@
 # and 0002 add one contribution each, made by `snarkjs powersoftau contribute` with its
 # operating-system randomness fixed (fixrand.cjs). At the power of 3 also: beacon and prepared,
 # made from 0002; after_beacon, a contribution to beacon; reduced, a file that
-# `powersoftau truncate` cuts to a power of 2.
+# `powersoftau truncate` cuts to a power of 2. At both powers also fresh_imported and
+# chained_imported: what `powersoftau import response` writes from 0000 and from 0001 with the
+# responses of tests/oracle (tools/gen_oracle.sh), the first under the name `fresh`.
 # With powers, for each of them 0000, 0001 and 0002, and 0002 has no name; then imported, which
 # is the contribution of 0001 made with `challenge contribute` and `import response` (from a
 # power of 14 on, snarkjs leaves other bytes in the unused part of the hash state of the
-# record), and imported_0002, a contribution to it.
+# record), with its response file, imported.response, and imported_0002, a contribution to it.
 # Next to each file that can take a contribution, the challenge that snarkjs exports from it.
 # Every file is reproducible. The fixed bytes, the names and the texts are also in the tests:
 # change them together.
@@ -40,8 +42,8 @@ if [ $# -gt 0 ]; then
     for P in "$@"; do
         chain "$P" ""
         N=$(printf '%02d' "$P")
-        $SJ_FIXED powersoftau challenge contribute bls12381 "$OUT/p${N}_0000.challenge" "$WORK/response" -e="first contributor" >/dev/null 2>&1
-        $SJ powersoftau import response "$OUT/p${N}_0000.ptau" "$WORK/response" "$OUT/p${N}_imported.ptau" -n=one >/dev/null 2>&1
+        $SJ_FIXED powersoftau challenge contribute bls12381 "$OUT/p${N}_0000.challenge" "$OUT/p${N}_imported.response" -e="first contributor" >/dev/null 2>&1
+        $SJ powersoftau import response "$OUT/p${N}_0000.ptau" "$OUT/p${N}_imported.response" "$OUT/p${N}_imported.ptau" -n=one >/dev/null 2>&1
         $SJ_FIXED powersoftau contribute "$OUT/p${N}_imported.ptau" "$OUT/p${N}_imported_0002.ptau" -e="second contributor" >/dev/null 2>&1
         for F in imported imported_0002; do
             $SJ powersoftau export challenge "$OUT/p${N}_$F.ptau" "$OUT/p${N}_$F.challenge" >/dev/null
@@ -53,6 +55,10 @@ fi
 
 chain 1 --name=two
 chain 3 --name=two
+for N in 01 03; do
+    $SJ powersoftau import response "$OUT/p${N}_0000.ptau" "$HERE/../tests/oracle/p${N}_fresh.response" "$OUT/p${N}_fresh_imported.ptau" -n=fresh >/dev/null 2>&1
+    $SJ powersoftau import response "$OUT/p${N}_0001.ptau" "$HERE/../tests/oracle/p${N}_chained.response" "$OUT/p${N}_chained_imported.ptau" >/dev/null 2>&1
+done
 $SJ powersoftau beacon "$OUT/p03_0002.ptau" "$OUT/p03_beacon.ptau" 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 10 -n=beacon >/dev/null 2>&1
 $SJ powersoftau export challenge "$OUT/p03_beacon.ptau" "$OUT/p03_beacon.challenge" >/dev/null
 $SJ_FIXED powersoftau contribute "$OUT/p03_beacon.ptau" "$OUT/p03_after_beacon.ptau" --name=after -e="after the beacon" >/dev/null 2>&1

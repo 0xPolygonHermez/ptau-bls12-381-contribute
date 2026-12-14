@@ -75,6 +75,10 @@ pub enum Error {
     ChallengeMismatch,
     /// The name is not one that snarkjs writes in a record as it is.
     Name,
+    /// The file does not have the size of a response to the `.ptau` file.
+    ResponseSize { found: u64, expected: u64 },
+    /// The response starts with another challenge hash than the one the `.ptau` file gives.
+    OtherChallenge,
 }
 
 impl From<io::Error> for Error {
@@ -104,6 +108,7 @@ impl std::fmt::Display for Error {
                 let why = match problem {
                     PointProblem::Encoding(EncodingError::Length) => "it is truncated",
                     PointProblem::Encoding(EncodingError::NotCanonical) => "a coordinate is not smaller than p",
+                    PointProblem::Encoding(EncodingError::NoSuchPoint) => "no point of the curve has its x",
                     PointProblem::Invalid(PointError::Infinity) => "it is the point at infinity",
                     PointProblem::Invalid(PointError::NotOnCurve) => "it is not on the curve",
                     PointProblem::Invalid(PointError::NotInSubgroup) => "it is not in the subgroup of order r",
@@ -126,6 +131,10 @@ impl std::fmt::Display for Error {
                 "the name must have 1 to 64 characters, where one outside the basic plane of Unicode (most emoji) counts as two, \
                  and cannot start with a byte order mark"
             ),
+            Error::ResponseSize { found, expected } => {
+                write!(f, "the response file has {found} bytes: a response to this .ptau file has {expected}")
+            }
+            Error::OtherChallenge => write!(f, "the response does not answer the challenge of this .ptau file: it starts with another hash"),
             Error::DeviceDisagrees { section, index } => {
                 write!(f, "{section}: the GPU and the CPU disagree on point {index}: the GPU cannot be trusted, nothing was written")
             }

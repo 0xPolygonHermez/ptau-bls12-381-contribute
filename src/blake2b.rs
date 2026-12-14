@@ -183,26 +183,41 @@ pub struct ResponseHash {
     hash: Blake2b,
     /// The points of the update that is being filled.
     update: Vec<u8>,
+    /// Bytes of a whole update.
+    update_bytes: usize,
 }
 
 /// snarkjs works on the points of 2^20 bytes of a section at a time: 10,922 points of G1 or
 /// 5,461 of G2, which take the same number of bytes in C.
 pub const UPDATE_BYTES: usize = (1 << 20) / 96 * 48;
 
+/// `snarkjs powersoftau import response` works on the points of 2^24 bytes at a time.
+pub const IMPORT_UPDATE_BYTES: usize = (1 << 24) / 96 * 48;
+
 impl ResponseHash {
     pub fn new(challenge_hash: &[u8; HASH_BYTES]) -> Self {
+        Self::with_updates_of(challenge_hash, UPDATE_BYTES)
+    }
+
+    /// The same hash fed as `snarkjs powersoftau import response` feeds it, in updates of
+    /// `IMPORT_UPDATE_BYTES`: the state for the record can differ in the unused part of its buffer.
+    pub fn of_import(challenge_hash: &[u8; HASH_BYTES]) -> Self {
+        Self::with_updates_of(challenge_hash, IMPORT_UPDATE_BYTES)
+    }
+
+    fn with_updates_of(challenge_hash: &[u8; HASH_BYTES], update_bytes: usize) -> Self {
         let mut hash = Blake2b::new();
         hash.update(challenge_hash);
-        ResponseHash { hash, update: Vec::with_capacity(UPDATE_BYTES) }
+        ResponseHash { hash, update: Vec::with_capacity(update_bytes), update_bytes }
     }
 
     /// The next points of a section, in C, in file order. Any number of whole points.
     pub fn points(&mut self, mut compressed: &[u8]) {
         while !compressed.is_empty() {
-            let take = (UPDATE_BYTES - self.update.len()).min(compressed.len());
+            let take = (self.update_bytes - self.update.len()).min(compressed.len());
             self.update.extend_from_slice(&compressed[..take]);
             compressed = &compressed[take..];
-            if self.update.len() == UPDATE_BYTES {
+            if self.update.len() == self.update_bytes {
                 self.end_section();
             }
         }
