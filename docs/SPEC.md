@@ -10,8 +10,15 @@ same points:
 - `powersoftau challenge contribute` reads a challenge file and writes a response file
   (§6.1).
 
-§5 says what these files are. An implementation that follows this document writes, for the
-same random input, the file that the snarkjs command writes, byte for byte.
+It also specifies the two commands that convert between these files. They use no secret:
+
+- `powersoftau export challenge` writes the challenge file of a `.ptau` file (§6.6);
+- `powersoftau import response` writes the new `.ptau` file from the old one and a response
+  file (§6.7).
+
+§5 says what these files are. An implementation that follows this document writes the file
+that the snarkjs command writes, byte for byte: a contribution for the same random input, a
+conversion for the same files.
 
 The reference is snarkjs 0.8.0, with the libraries it installs (ffjavascript 0.4.0,
 wasmcurves 0.3.0, @noble/hashes 1.7.1). For
@@ -26,7 +33,8 @@ the handling of secrets in memory) is in [DESIGN.md](DESIGN.md).
 ## 1. Conventions
 
 - §N is section N of this document. Elsewhere, a section is a part of a file (§5).
-- `powersoftau contribute` and `powersoftau challenge contribute`, without the name of a
+- `powersoftau contribute`, `powersoftau challenge contribute`,
+  `powersoftau export challenge` and `powersoftau import response`, without the name of a
   program, are the commands of any implementation. A sentence that holds for one program
   only names it, as in `snarkjs powersoftau contribute`.
 - Bytes are written in hexadecimal. `a ‖ b` is the concatenation of two byte strings.
@@ -121,7 +129,17 @@ decodes to the point at infinity.
 The same point has one encoding of each kind, and the three carry the same information: U
 and LEM hold both coordinates, C holds `x` and the sign of `y`.
 
-A contribution never decodes C and never encodes the point at infinity.
+**Decoding C.** If bit 6 of byte 0 is set, the bytes stand for the point at infinity,
+whatever the other bits are. Otherwise bit 7 of byte 0 is the sign, and with that bit
+cleared the bytes are `Enc(x)`: each 48-byte integer MUST be smaller than `p`, which an
+encoding with bit 5 of byte 0 set is not. The point is the `(x, y)` of the curve of its
+group whose `y` is negative exactly when the sign bit is set. When no `y` satisfies the
+equation of the curve, no point has this `x`. No point has `y = 0`: it would have order 2,
+and `h1 * r` and `h2 * r` are odd. So C of a decoded point other than the point at infinity
+is the bytes it was decoded from.
+
+A contribution never decodes C and never encodes the point at infinity. Only
+`powersoftau import response` decodes C (§6.7).
 
 ## 4. Randomness
 
@@ -208,9 +226,9 @@ A `.ptau` file is the state of a ceremony: its points and one record for each co
 made so far, so the file carries its own history (§5.3). A challenge file is the input of
 one contribution: the hash of the previous response and the same points. A response file
 is the result: the hash of the challenge, the new points and the public key (§5.2).
-`snarkjs powersoftau export challenge` writes the challenge file of a `.ptau` file, and
-`snarkjs powersoftau import response` writes the new `.ptau` file from the old one and a
-response file.
+`powersoftau export challenge` writes the challenge file of a `.ptau` file (§6.6), and
+`powersoftau import response` writes the new `.ptau` file from the old one and a response
+file (§6.7).
 
 ### 5.1 The sections
 
@@ -256,8 +274,8 @@ the whole challenge file, its first 64 bytes included. The *response hash* is `H
 whole response file. A challenge does not store its power: it follows from the size of the
 file.
 
-The challenge of a `.ptau` file is the file that `snarkjs powersoftau export challenge`
-writes from it: the response hash of its last contribution and its five sections in U. A
+The challenge of a `.ptau` file is the file that `powersoftau export challenge` writes
+from it (§6.6): the response hash of its last contribution and its five sections in U. A
 `.ptau` file and its challenge hold the same points.
 
 ### 5.3 The `.ptau` file
@@ -314,10 +332,15 @@ to 64 UTF-16 code units, and MUST NOT start with U+FEFF: other names do not surv
 
 ## 6. The contribution
 
-§6.1 and §6.4 are the procedures of the two commands. Both make the key pair of §6.2 and
-validate their input as in §6.3. §6.5 is the state of the response hash, which
-`powersoftau contribute` writes in a record. When a contribution stops, at any step, no
+§6.1 and §6.4 are the procedures of `powersoftau challenge contribute` and of
+`powersoftau contribute`. Both make the key pair of §6.2 and validate their input as in
+§6.3. §6.5 is the state of the response hash, which `powersoftau contribute` and
+`powersoftau import response` write in a record. When a contribution stops, at any step, no
 response and no new `.ptau` file is left.
+
+§6.6 and §6.7 are the two conversions between the files of a contribution. They make no key
+pair and use no secret. When one stops, at any step, no challenge and no new `.ptau` file
+is left.
 
 ### 6.1 `powersoftau challenge contribute`
 
@@ -420,8 +443,8 @@ Input: the old `.ptau` file, `e` and `t` (§4.3), and optionally a name. Output:
 
 `R ‖ public key` is the response file of §5.2, so `rh` is the hash of the response that
 `powersoftau challenge contribute` writes for the same contribution, and `nch` is the hash
-of the challenge of the new file. The two commands give the same points, the same `rh` and
-the same `nch`.
+of the challenge of the new file. `powersoftau contribute` and
+`powersoftau challenge contribute` give the same points, the same `rh` and the same `nch`.
 
 Step 5 is not in snarkjs (§7). `ch` alone ties the key pair to the old file: without the
 step, a contribution to a file whose points were changed after its last contribution would
@@ -477,19 +500,73 @@ pass through the buffer. The library does so only at offsets of the call that ar
 of 4; every call of a contribution has a length that is a multiple of 16, so there `w` is
 always a multiple of 16 and the condition on `at` always holds.
 
-`snarkjs powersoftau import response` feeds the same `R` in calls of 8,388,576 bytes. The
-state it stores has the same chaining value, the same counts and the same first `w` bytes;
-from a power of 14 on, the last 16 bytes of its buffer are other bytes of `R`. So the
-record that `powersoftau contribute` writes and the record that
-`snarkjs powersoftau import response` writes for the same contribution, made with
-`powersoftau challenge contribute`, can differ in those 16 bytes, and in nothing else.
+`snarkjs powersoftau import response` feeds the same `R` in other calls: one with `ch`, and
+then, for each section, calls of 8,388,576 bytes of C (174,762 points of G1 or 87,381 of
+G2) with a shorter one at the end of the section. Their lengths are multiples of 16 too.
+The state that `powersoftau import response` stores (§6.7) is the state after these calls.
+It has the same chaining value, the same counts and the same first `w` bytes; from a power
+of 14 on, the last 16 bytes of its buffer are other bytes of `R`. So the record that
+`powersoftau contribute` writes and the record that `powersoftau import response` writes
+for the same contribution, made with `powersoftau challenge contribute`, can differ in
+those 16 bytes, and in nothing else.
+
+### 6.6 `powersoftau export challenge`
+
+Input: a `.ptau` file. Output: its challenge (§5.2).
+
+1. Read the header and the records of the file, as in step 1 of §6.4.
+2. `ch` as in step 2 of §6.4. `prev` = the response hash of the last record (§6.5), or
+   `H("")` in a file without contributions.
+3. Write `prev`, then the five sections in order, each point decoded from LEM and encoded
+   in U. A 48-byte integer that is not smaller than `p` stops the export.
+4. The hash of what was written MUST be `ch`. If it is not, the points are not those that
+   the last contribution recorded: stop. The five points that the last record keeps (§5.3)
+   MUST also be the bytes of the file at their places, as in step 5 of §6.4.
+
+Of the checks of §6.3 the export makes the first only: the others are for whoever applies
+a secret to the points (§6.1).
+
+### 6.7 `powersoftau import response`
+
+Input: the old `.ptau` file, a response, and optionally a name. Output: the new `.ptau`
+file.
+
+1. Read the header and the records of the old file, as in step 1 of §6.4. `ch` as in step 2
+   of §6.4.
+2. The response MUST have `288 N + 1264` bytes, and its first 64 bytes MUST be `ch`:
+   otherwise it is not a response to the challenge of the old file, and the import stops.
+3. For each section in order, decode each point from C (§3). The points are taken in file
+   order and the first one that fails stops the import, with the first of these reasons
+   that applies to it:
+   1. it is the point at infinity;
+   2. one of its 48-byte integers is not smaller than `p`;
+   3. no point has its `x`;
+   4. it is not in the subgroup: `[r]P` is not `O`.
+4. Decode the nine points of the public key from U and validate each as in §6.3.
+5. `rh = H(response)`. The state of the hash after `R`, the response without its public
+   key, goes to the record, with `R` fed in the calls that §6.5 gives for
+   `snarkjs powersoftau import response`.
+6. The next challenge hash is `nch = H(rh ‖ U(points))`, the five sections in order.
+7. Write the new file as in step 8 of §6.4: sections 2 to 6 are the points of the response
+   in LEM, and the record holds the five points of §5.3, the public key of the response,
+   the state of step 5 and `nch`.
+
+The import reads the header and the records of the old file, and none of its points.
+
+Steps 3 and 4 are not in snarkjs (§7). With them, every point of the new file is a point of
+its group other than `O`. They do not establish that the response is a contribution to the
+challenge: that is the work of the verifier (§8), on the new file.
+
+For a response made by `powersoftau challenge contribute`, the new file has the points,
+`rh` and `nch` of the file that `powersoftau contribute` writes for the same contribution,
+and their records differ at most in the 16 bytes of §6.5.
 
 ## 7. Differences from snarkjs
 
 For a file that snarkjs wrote from valid points, the output is the same file. The
 differences are in what is refused and in the command line.
 
-In both commands:
+In `powersoftau contribute` and `powersoftau challenge contribute`:
 
 | Subject | snarkjs 0.8.0 | ptau-native |
 | --- | --- | --- |
@@ -525,6 +602,34 @@ In `powersoftau contribute`:
 
 A zero secret and a sampled point at infinity each have probability about 2^-255.
 
+`powersoftau export challenge` and `powersoftau import response` read their `.ptau` file as
+`powersoftau contribute` reads the old file, and write their output as it writes the new
+one. Of the rows above, these hold for them too, with the command in the place of the
+contribution: the power, writing the output, the public key of the last record, a record of
+the old file and the container; in `powersoftau export challenge`, also a next challenge
+hash of 64 bytes `ff`; in `powersoftau import response`, also the name. Their lines for the
+hashes are those of snarkjs under the name `ptau-native`, and the lines of `-v` are their
+own. Neither program warns of the sections of `prepare phase2` in these two commands, and
+the file that `powersoftau import response` writes does not have them.
+
+In `powersoftau export challenge`:
+
+| Subject | snarkjs 0.8.0 | ptau-native |
+| --- | --- | --- |
+| A file whose points do not give the challenge hash of its last record | the challenge is written, then the command fails | the export stops and leaves no file |
+| The points that the last record keeps | not compared | step 4 of §6.6 |
+| A 48-byte integer of a point that is not smaller than `p` | not checked | the export stops |
+| Options | `-v` | also `-t` |
+
+In `powersoftau import response`:
+
+| Subject | snarkjs 0.8.0 | ptau-native |
+| --- | --- | --- |
+| The points of the response | converted without a check | step 3 of §6.7 |
+| The public key of the response | copied without a check | step 4 of §6.7 |
+| A last record whose next challenge hash is 64 bytes `ff` | the first 64 bytes of the response are taken as the challenge hash | the import stops |
+| Options | `-n`, `-v`, `-nopoints`, `-nocheck` | `-n`, `-v`, `-t`, `--gpu`; `-nopoints`, which writes a file without its points, and `-nocheck`, which changes nothing in snarkjs 0.8.0, are not offered |
+
 ## 8. Security considerations
 
 - **Trust model.** The parameters that a ceremony produces are sound if at least one
@@ -539,8 +644,9 @@ A zero secret and a sampled point at infinity each have probability about 2^-255
   MUST be verified before the ceremony continues from it: that the public key is
   consistent, and that the sections are the previous ones multiplied by consistent powers.
   `snarkjs powersoftau verify` does this for the coordinator, on the new `.ptau` file or
-  after `snarkjs powersoftau import response`. The verifier is also the only one who checks
-  the records before the last one.
+  after `powersoftau import response`, which validates each point (§6.7) and does not
+  verify the contribution. The verifier is also the only one who checks the records before
+  the last one.
 - **What the contributor checks.** That the challenge hash is the one the coordinator
   published for this round, and later that the response hash is listed in the final file.
 - **Input validation** (§6.3) protects the contributor's secrets, not the ceremony.
@@ -567,7 +673,7 @@ three encodings, `lem`, `u` and `c`. The file names `p` as `q`.
 | `g1_apply_key`, `g2_apply_key` | `input_lem`, six points; per case, `first`, `inc` and `output_lem`, where point `i` is multiplied by `first * inc^i` (with `inc^0 = 1`, also when `inc` is 0) |
 | `keypair` | the key pair of §6.2 made with `Stream(seed)` and with `challenge` as the challenge hash `ch`: per secret, `prv`, `g1_s`, `g1_sx`, `g2_sp`, `g2_spx`; and `pubkey_u`, the public key |
 | `entropy_rng` | `os_random` (`e`), `text` (`t`) and `words`, the first 20 words of the stream of §4.3 |
-| `g1_outside`, `g2_outside` | points in U that validation must refuse: `on_curve_outside_subgroup` (three) and `off_curve_scaled_generator` (one) |
+| `g1_outside`, `g2_outside` | points in U that validation must refuse: `on_curve_outside_subgroup` (three) and `off_curve_scaled_generator` (one). `small_x`: for each `k` from 1 to 64, `x`, which is `Enc` (§3) of `k` in G1 and of `k + u` in G2, and, when the curve has points with this `x`, the two `points`, each in `lem` and in `c`; without `points`, no point has this `x` |
 
 `tests/oracle/` holds whole files written with snarkjs by `tools/gen_oracle.sh`, for powers
 1, 2, 3, 5 and 8. `pNN_fresh` is the first challenge of a ceremony and its response.
@@ -586,9 +692,13 @@ adds a beacon to `p03_0002` and `p03_after_beacon` a contribution to that (rando
 `after the beacon`, name `after`); `p03_prepared` is `p03_0002` after `prepare phase2`, and
 `p03_reduced` a file cut to a power of 2. Next to each file that can take a contribution is
 the challenge that snarkjs exports from it. With powers as arguments the script writes the
-same chain for each, and two files more: `imported`, the first contribution made with
-`snarkjs powersoftau challenge contribute` and `snarkjs powersoftau import response`, and a
-contribution to it.
+same chain for each, and three files more: `imported`, the first contribution made with
+`snarkjs powersoftau challenge contribute` and `snarkjs powersoftau import response`, the
+response that was imported, and a contribution to `imported`. At powers 1 and 3,
+`pNN_fresh_imported` and `pNN_chained_imported` are what
+`snarkjs powersoftau import response` writes from `pNN_0000` and `pNN_0001` with the
+responses of `tests/oracle/`, the first under the name `fresh` and the second without a
+name; these four files have no challenge next to them.
 
 `tests/vectors/hash_states.json` was written by `tools/gen_hash_states.mjs` with the hash
 library of snarkjs: states of the response hash in the 216 bytes of §6.5.
@@ -597,7 +707,11 @@ library of snarkjs: states of the response hash in the 216 bytes of §6.5.
 `(i + 7 j + s) * 2654435761 mod 2^32`. `responses` holds a hash fed as step 6 of §6.4
 feeds it: 64 bytes of value 7, then `updates` calls of 524,256 bytes, where byte `i` of
 call `u` is `(31 i + u) mod 256`; `state` is the state then, and `hash` the hash after 1152
-more bytes of value 9. The longest has 8,200 calls: more than 2^32 bytes.
+more bytes of value 9. The longest has 8,200 calls: more than 2^32 bytes. `imports` holds
+a hash fed as `powersoftau import response` feeds it (§6.5): 64 bytes of value 7, then for
+each of its `sections` calls of the lengths given, of 8,388,576 bytes or, the last of a
+section, fewer; byte `i` of call `u`, counted over all the sections, is
+`(31 i + u) mod 256`, and `state` and `hash` are as in `responses`.
 
 A short vector, for `k = [1, 2, 3, 4, 5, 6, 7, 8]`:
 
@@ -634,7 +748,7 @@ Informative:
 | § | Source |
 | --- | --- |
 | 2, cofactors | `ffjavascript/src/bls12381.js` |
-| 3 | `wasmcurves/src/build_curve_jacobian_a0.js` (`LEMtoU`, `LEMtoC`); the sign: `isNegative` in `build_f1m.js` and `build_f2m.js` |
+| 3 | `wasmcurves/src/build_curve_jacobian_a0.js` (`LEMtoU`, `LEMtoC`, `CtoLEM`); the sign: `isNegative` in `build_f1m.js` and `build_f2m.js` |
 | 4.1 | `ffjavascript/src/chacha.js` |
 | 4.2 | `fromRng` in `ffjavascript/src/wasm_field1.js` and `wasm_curve.js` |
 | 4.3 | `getRandomRng` in `src/misc.js` |
@@ -644,3 +758,5 @@ Informative:
 | 6.3 | `assertCanonicalUncompressedPoints`, `assertValidPoints` in `src/mpc_applykey.js`; the subgroup: `src/subgroup_check.js` |
 | 6.4 | `src/powersoftau_contribute.js`; `calculateFirstChallengeHash` in `src/powersoftau_utils.js` |
 | 6.5 | `toPartialHash`, `fromPartialHash` in `src/misc.js`; `update` in `@noble/hashes/esm/_blake.js`; the cut of `import response`: `src/powersoftau_import.js` |
+| 6.6 | `src/powersoftau_export_challenge.js` |
+| 6.7 | `src/powersoftau_import.js` |
