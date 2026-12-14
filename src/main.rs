@@ -411,13 +411,13 @@ fn run_import(old: &Path, response: &Path, new: &Path, options: Options, threads
         return Err("this program was built without the GPU backend (build it with `--features gpu`)".into());
     }
     let name = options.name.as_deref();
-    #[cfg(feature = "gpu")]
-    let mut device = if options.gpu { Some(contribute::open_gpu().map_err(|e| e.to_string())?) } else { None };
     // a file or a name that cannot be used is refused before the work, not after it
     check_files(old, new, name).map_err(|e| match e {
         contribute::Error::Ptau(_) => format!("{}: {e}", old.display()),
         _ => e.to_string(),
     })?;
+    #[cfg(feature = "gpu")]
+    let mut device = if options.gpu { Some(contribute::open_gpu().map_err(|e| e.to_string())?) } else { None };
     #[cfg(feature = "gpu")]
     let outcome = match device.as_mut() {
         Some(device) => import_response_on_gpu(old, response, new, name, threads, device),

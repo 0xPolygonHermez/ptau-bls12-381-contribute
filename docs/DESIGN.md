@@ -199,7 +199,7 @@ contribution or an import returns (`Outcome`, `PtauOutcome`) has a field `device
 the number of points of the sections that went through the GPU, all of them with `--gpu`
 and none without, and the program prints it with `-v` when it is not zero. The program
 never changes backend on its own: without a usable GPU, `--gpu` fails before the
-contributor is asked for the random text, and in an import before a file is opened. The
+contributor is asked for the random text, and in an import before a point is read. The
 memory of the GPU is freed after the output is complete; a failure to free it is a warning.
 
 ### The spot check

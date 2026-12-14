@@ -264,6 +264,28 @@ fn without_a_gpu_the_option_of_the_import_fails() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// With no GPU that the program can use, an import with `--gpu` still refuses a name that
+/// cannot be taken in the same words, and fails for the GPU only when the files are good.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_name_that_cannot_be_taken_is_refused_before_the_gpu_is_opened() {
+    let dir = scratch("gpu-unusable");
+    let (old, response) = (repo("ptau/p03_0001.ptau"), repo("oracle/p03_chained.response"));
+    std::fs::create_dir(dir.join("taken")).unwrap();
+    let without_a_device = |new: &str| {
+        let mut program = Command::new(PROGRAM);
+        program.args(["ptir", text(&old), text(&response), new, "--gpu"]).env("CUDA_VISIBLE_DEVICES", "");
+        refusal(&program.current_dir(&dir).stdin(Stdio::null()).output().unwrap())
+    };
+    let said = without_a_device("taken");
+    assert!(said.contains("taken: is a directory") && !said.contains("GPU"), "{said}");
+    let said = without_a_device("new.ptau");
+    assert!(said.starts_with("[ERROR] ptau-native: GPU: "), "{said}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(dir.join("taken")).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// With `--gpu` the device decodes and validates every point of the sections, the program
 /// says so with `-v`, and the file is the same file.
 #[cfg(feature = "gpu")]

@@ -336,7 +336,7 @@ one secret. `snarkjs powersoftau verify` does, on the new `.ptau` file.
 
 ```sh
 cargo test --release                   # 142 tests
-cargo test --release --features gpu    # 187 tests, on a machine with the GPU
+cargo test --release --features gpu    # 188 tests, on a machine with the GPU
 cargo test --test residue              # the search for secrets, in the debug profile too
 ```
 
