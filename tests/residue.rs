@@ -22,6 +22,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -279,30 +280,33 @@ fn windows(needles: &[(String, Vec<u8>)]) -> HashMap<u64, String> {
     map
 }
 
-/// Reads `buffer.len()` bytes at `at` a page at a time, and leaves zeros for the pages of a
-/// guard region. `madvise(MADV_GUARD_INSTALL)` puts those inside a readable mapping, and glibc
-/// 2.43 makes the guard page of a thread stack that way, where older versions made a mapping
-/// with no access; reading one through /proc/self/mem gives EIO. A page that cannot be read
-/// for any other reason is still an error.
-fn read_around_guard_pages(memory: &File, pagemap: &File, at: usize, buffer: &mut [u8]) -> std::io::Result<()> {
+/// Reads `buffer.len()` bytes at `at` a page at a time, and returns the parts of `buffer` that
+/// are pages of a guard region: nothing was read into them. `madvise(MADV_GUARD_INSTALL)` puts
+/// those inside a readable mapping, and glibc 2.43 makes the guard page of a thread stack that
+/// way, where older versions made a mapping with no access; reading one through
+/// /proc/self/mem gives EIO. A page that cannot be read for any other reason is still an error.
+fn read_around_guard_pages(memory: &File, pagemap: &File, at: usize, buffer: &mut [u8]) -> std::io::Result<Vec<Range<usize>>> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut guarded: Vec<Range<usize>> = Vec::new();
     let mut offset = 0;
     while offset < buffer.len() {
         let address = at + offset;
         let end = (offset + page - address % page).min(buffer.len());
-        let part = &mut buffer[offset..end];
-        if let Err(e) = memory.read_exact_at(part, address as u64) {
+        if let Err(e) = memory.read_exact_at(&mut buffer[offset..end], address as u64) {
             // one entry of 8 bytes per page: bit 58 marks a guard region
             let mut entry = [0u8; 8];
             pagemap.read_exact_at(&mut entry, (address / page * 8) as u64)?;
             if (u64::from_ne_bytes(entry) >> 58) & 1 == 0 {
                 return Err(e);
             }
-            part.fill(0);
+            match guarded.last_mut() {
+                Some(last) if last.end == offset => last.end = end,
+                _ => guarded.push(offset..end),
+            }
         }
-        offset += part.len();
+        offset = end;
     }
-    Ok(())
+    Ok(guarded)
 }
 
 /// Searches every readable page of the process and returns the needles found, each with the
@@ -329,14 +333,19 @@ fn scan(windows: &HashMap<u64, String>) -> BTreeSet<String> {
         while at < end {
             let length = (end - at).min(STEP + 7);
             memory.seek(SeekFrom::Start(at as u64)).unwrap();
+            let mut guarded = Vec::new();
             if memory.read_exact(&mut buffer[..length]).is_err() {
-                if let Err(e) = read_around_guard_pages(&memory, &pagemap, at, &mut buffer[..length]) {
-                    panic!("{length} bytes at {at:#x} ({permissions} {name}) could not be searched: {e}");
-                }
+                guarded = match read_around_guard_pages(&memory, &pagemap, at, &mut buffer[..length]) {
+                    Ok(guarded) => guarded,
+                    Err(e) => panic!("{length} bytes at {at:#x} ({permissions} {name}) could not be searched: {e}"),
+                };
             }
             for (i, window) in buffer[..length].windows(8).enumerate() {
                 if own.contains(&(at + i)) {
                     continue; // the copy this search is reading into
+                }
+                if guarded.iter().any(|pages| i < pages.end && pages.start < i + 8) {
+                    continue; // 8 bytes that touch a guard region are not 8 bytes of the process
                 }
                 let masked = u64::from_le_bytes(window.try_into().unwrap()) ^ MASK64;
                 if let Some(label) = windows.get(&masked) {

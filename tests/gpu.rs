@@ -359,9 +359,10 @@ fn the_device_copy_of_the_scalars_is_erased() {
 }
 
 /// How many times 8 consecutive bytes of the process are, XORed with 0x5c, one of `pieces`.
-/// Memory that cannot be read is skipped, a page at a time: other tests map and unmap theirs
-/// meanwhile, and a guard page can sit inside a readable mapping (glibc 2.43 makes the guard
-/// page of a thread stack that way), where it would otherwise hide the rest of its chunk.
+/// Memory that cannot be read is skipped, a page at a time, with every 8 bytes that touch it:
+/// other tests map and unmap theirs meanwhile, and a guard page can sit inside a readable
+/// mapping (glibc 2.43 makes the guard page of a thread stack that way), where it would
+/// otherwise hide the rest of its chunk.
 fn count_in_the_process(pieces: &std::collections::HashSet<u64>) -> usize {
     use std::os::unix::fs::FileExt;
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
@@ -380,20 +381,26 @@ fn count_in_the_process(pieces: &std::collections::HashSet<u64>) -> usize {
         while at < end {
             let length = ((end - at) as usize).min(buffer.len());
             let chunk = &mut buffer[..length];
+            let mut unread: Vec<std::ops::Range<usize>> = Vec::new(); // the pages of the chunk that could not be read
             if memory.read_exact_at(chunk, at).is_err() {
-                // again a page at a time, with zeros for the pages that cannot be read
+                // again a page at a time
                 let mut offset = 0;
                 while offset < length {
                     let address = at + offset as u64;
                     let next = (offset + (page - address % page) as usize).min(length);
                     if memory.read_exact_at(&mut chunk[offset..next], address).is_err() {
-                        chunk[offset..next].fill(0);
+                        match unread.last_mut() {
+                            Some(last) if last.end == offset => last.end = next,
+                            _ => unread.push(offset..next),
+                        }
                     }
                     offset = next;
                 }
             }
             let hit = |window: &[u8]| pieces.contains(&(u64::from_le_bytes(window.try_into().unwrap()) ^ 0x5c5c_5c5c_5c5c_5c5c));
-            count += chunk.windows(8).filter(|window| hit(window)).count();
+            // 8 bytes that touch a page that was not read are not 8 bytes of the process
+            let read = |i: usize| !unread.iter().any(|pages| i < pages.end && pages.start < i + 8);
+            count += chunk.windows(8).enumerate().filter(|(i, window)| read(*i) && hit(window)).count();
             at += 1 << 20;
         }
     }
