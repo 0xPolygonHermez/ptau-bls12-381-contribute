@@ -12,14 +12,18 @@
 //! the file was the right one.
 //!
 //! What the search cannot see: a secret in another encoding (blst's recoded digits and half
-//! scalars), processor registers, pages already returned to the kernel. The program's `main`
-//! is not run here: the text typed by the contributor and the process settings are its own.
+//! scalars), processor registers, pages already returned to the kernel, the pages of a guard
+//! region, which nothing can read. The program's `main` is not run here: the text typed by the
+//! contributor and the process settings are its own.
 //!
 //! This file holds a single test on purpose: no other test runs in the process.
 #![cfg(target_os = "linux")]
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -276,12 +280,42 @@ fn windows(needles: &[(String, Vec<u8>)]) -> HashMap<u64, String> {
     map
 }
 
+/// Reads `buffer.len()` bytes at `at` a page at a time, and returns the parts of `buffer` that
+/// are pages of a guard region: nothing was read into them. `madvise(MADV_GUARD_INSTALL)` puts
+/// those inside a readable mapping, and glibc 2.43 makes the guard page of a thread stack that
+/// way, where older versions made a mapping with no access; reading one through
+/// /proc/self/mem gives EIO. A page that cannot be read for any other reason is still an error.
+fn read_around_guard_pages(memory: &File, pagemap: &File, at: usize, buffer: &mut [u8]) -> std::io::Result<Vec<Range<usize>>> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut guarded: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let address = at + offset;
+        let end = (offset + page - address % page).min(buffer.len());
+        if let Err(e) = memory.read_exact_at(&mut buffer[offset..end], address as u64) {
+            // one entry of 8 bytes per page: bit 58 marks a guard region
+            let mut entry = [0u8; 8];
+            pagemap.read_exact_at(&mut entry, (address / page * 8) as u64)?;
+            if (u64::from_ne_bytes(entry) >> 58) & 1 == 0 {
+                return Err(e);
+            }
+            match guarded.last_mut() {
+                Some(last) if last.end == offset => last.end = end,
+                _ => guarded.push(offset..end),
+            }
+        }
+        offset = end;
+    }
+    Ok(guarded)
+}
+
 /// Searches every readable page of the process and returns the needles found, each with the
 /// kind of memory it was found in.
 fn scan(windows: &HashMap<u64, String>) -> BTreeSet<String> {
     const STEP: usize = 1 << 20;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let mut memory = std::fs::File::open("/proc/self/mem").unwrap();
+    let mut memory = File::open("/proc/self/mem").unwrap();
+    let pagemap = File::open("/proc/self/pagemap").unwrap();
     let mut buffer = vec![0u8; STEP + 7];
     let own = buffer.as_ptr() as usize..buffer.as_ptr() as usize + buffer.len();
     let mut found = BTreeSet::new();
@@ -299,12 +333,19 @@ fn scan(windows: &HashMap<u64, String>) -> BTreeSet<String> {
         while at < end {
             let length = (end - at).min(STEP + 7);
             memory.seek(SeekFrom::Start(at as u64)).unwrap();
-            if let Err(e) = memory.read_exact(&mut buffer[..length]) {
-                panic!("{length} bytes at {at:#x} ({permissions} {name}) could not be searched: {e}");
+            let mut guarded = Vec::new();
+            if memory.read_exact(&mut buffer[..length]).is_err() {
+                guarded = match read_around_guard_pages(&memory, &pagemap, at, &mut buffer[..length]) {
+                    Ok(guarded) => guarded,
+                    Err(e) => panic!("{length} bytes at {at:#x} ({permissions} {name}) could not be searched: {e}"),
+                };
             }
             for (i, window) in buffer[..length].windows(8).enumerate() {
                 if own.contains(&(at + i)) {
                     continue; // the copy this search is reading into
+                }
+                if guarded.iter().any(|pages| i < pages.end && pages.start < i + 8) {
+                    continue; // 8 bytes that touch a guard region are not 8 bytes of the process
                 }
                 let masked = u64::from_le_bytes(window.try_into().unwrap()) ^ MASK64;
                 if let Some(label) = windows.get(&masked) {
