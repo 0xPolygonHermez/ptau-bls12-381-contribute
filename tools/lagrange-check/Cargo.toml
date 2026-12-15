@@ -1,0 +1,17 @@
+[package]
+name = "lagrange-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Checks the Lagrange sections of a prepared .ptau file of BLS12-381 against the points of its ceremony, in bounded memory"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+blst = "0.3.17"
+
+[profile.release]
+overflow-checks = true
+
+# a program of its own: it shares no code with the crate whose files it checks
+[workspace]

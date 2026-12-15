@@ -188,6 +188,30 @@ anyone can check its result: `snarkjs powersoftau verify` compares every size of
 12 to 15 with the points of sections 2 to 5. A prepared file is to be verified before it is
 used, as a contribution is.
 
+### The check of a prepared file
+
+`snarkjs powersoftau verify` holds a whole size in memory. `tools/lagrange-check` makes the
+same comparison in bounded memory. It is a program of its own, with blst as its only
+dependency and no code of ptau-native, so that an error of one is not an error of the
+other.
+
+For the `n` points `T_i` of a size, its Lagrange points `L_u` and any number `c`,
+
+    sum_u c^u L_u = sum_i r_i T_i,    r_i = (1 - c^n) / (n (1 - c w^(-i)))
+
+with `w` the root of unity of order `n`: the sum over `u` of `(c w^(-i))^u` is a geometric
+sum. Each side is a sum of multiples of points, computed a chunk at a time, and the `r_i`
+of a chunk cost one inversion. If the stored points are not the Lagrange points, the two
+sides are different polynomials in `c` of degree below `n`, and they agree for fewer than
+`n` values of `c`. The program draws `c` below `2^248`, so a size that is wrong passes with
+probability below `n / 2^248`. The argument needs every point in the group of order `r`:
+the program validates every point of sections 2 to 5 and 12 to 15, and refuses the point
+at infinity.
+
+It compares the new sections with the points of the same file and reads nothing else. That
+sections 2 to 7 are those of the ceremony is for `snarkjs powersoftau verify` to say, on
+the file that was prepared, whose bytes the prepared file repeats.
+
 ## All commands
 
 Points are processed in chunks, by several threads. Whatever the number of threads, the
@@ -413,6 +437,9 @@ The files:
   sum that defines the Lagrange points and, on the GPU, with points at infinity, equal and
   opposite points, numbers above `r` and points outside the subgroup. Those of
   `src/prepare_phase2.rs` make the engine fail at each of its calls.
+- **The checker.** `tools/lagrange-check/tests/check.rs` runs the program on the prepared
+  files of `tests/ptau` and on copies of them with points exchanged, replaced, made not
+  valid or missing.
 - **Secrets.** `tests/residue.rs` searches the memory of the process for 8 consecutive
   bytes of any secret after a contribution, and `tests/gpu.rs` reads back the host buffer,
   the buffer on the GPU and the memory of the GPU threads, and searches every readable

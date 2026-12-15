@@ -109,7 +109,9 @@ The same holds for the file of `powersoftau prepare phase2`. With `--gpu`, the p
 not compute again what the GPU returns: `snarkjs powersoftau verify` checks the new
 sections against the points of the ceremony, and the file is to be used only after it.
 For a prepared file that verification needs memory that grows with the power: more than
-the 62 GB of the machine of the figures at power 26 ([Time](#time)).
+the 62 GB of the machine of the figures at power 26 ([Time](#time)). Where it does not
+fit, `tools/lagrange-check` checks the new sections in bounded memory
+([Checking a prepared file](#checking-a-prepared-file)).
 
 ## Hardware requirements
 
@@ -257,6 +259,32 @@ of the old one. It validates every point of the old file, as a contribution does
 leaves no file if one is not valid. It does not look at what the records say: verify the
 old file first.
 
+### Checking a prepared file
+
+`snarkjs powersoftau verify` verifies a prepared file as it does any other. For the new
+sections it holds each size in memory, which at the larger powers is more than a machine
+has ([Time](#time)). `tools/lagrange-check` checks the new sections in bounded memory:
+
+```sh
+cargo build --release --manifest-path tools/lagrange-check/Cargo.toml
+tools/lagrange-check/target/release/lagrange-check pot_final.ptau
+```
+
+It is a program of its own, with blst as its only dependency and no code of ptau-native.
+For each size of each new section it compares a random combination of the Lagrange points
+with the same combination computed from the points of the ceremony in the same file, and
+it validates every point of both ([DESIGN.md](docs/DESIGN.md#the-check-of-a-prepared-file)).
+It prints a line for each size and ends with `Lagrange sections ok`. It returns 1 if a size
+does not hold, and 2 if the file or one of its points is not valid.
+
+It does not verify the ceremony. Verify the file that is prepared with
+`snarkjs powersoftau verify`, and compare it with the start of the prepared file, which
+repeats its bytes but for the count of sections:
+
+```sh
+cmp <(tail -c +13 pot_beacon.ptau) <(tail -c +13 pot_final.ptau | head -c $(( $(wc -c < pot_beacon.ptau) - 12 )))
+```
+
 ### All commands
 
 Nothing is printed while the program works. With `-v` it prints its progress, in `[DEBUG]`
@@ -325,9 +353,8 @@ Every ptau-native file behind these figures was accepted by `snarkjs powersoftau
 (the response files after `powersoftau import response`), or is byte-identical to one that
 was, but for the prepared file of power 26. The challenge file, the imported `.ptau` file
 and the prepared file of power 18 are those that snarkjs wrote from the same input. The
-prepared file of power 26 was checked with a program that is not in this repository: for
-each size of each new section, a random combination of its points against the same
-combination computed from the points of the ceremony.
+prepared file of power 26 was checked with `tools/lagrange-check`
+([Checking a prepared file](#checking-a-prepared-file)).
 
 ## Secrets
 
@@ -397,6 +424,7 @@ one secret. `snarkjs powersoftau verify` does, on the new `.ptau` file.
 cargo test --release                   # 162 tests
 cargo test --release --features gpu    # 210 tests, on a machine with the GPU
 cargo test --test residue              # the search for secrets, in the debug profile too
+cargo test --release --manifest-path tools/lagrange-check/Cargo.toml    # the checker of prepared files
 ```
 
 - **Against snarkjs.** From files that snarkjs wrote with its randomness fixed (`.ptau`
@@ -427,7 +455,11 @@ cargo test --test residue              # the search for secrets, in the debug pr
   ptau-native printed. At powers 23 and 24, a file prepared with `--gpu`, which
   `snarkjs powersoftau verify` accepts; at power 18 it is the file that snarkjs prepares.
   At power 26, a file prepared with `--gpu` that snarkjs could not verify on this machine
-  ([Time](#time)).
+  ([Time](#time)) and that `tools/lagrange-check` accepts.
+- **The checker.** `tools/lagrange-check` must accept the prepared files of snarkjs,
+  whatever the number of points it takes at a time, and refuse a file with a Lagrange
+  point or a point of the ceremony changed, with a point that is not valid, or with a
+  section of another size.
 
 [DESIGN.md](docs/DESIGN.md#tests) says where the tests and their files are.
 
