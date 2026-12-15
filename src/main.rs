@@ -15,6 +15,7 @@ use ptau_native::import_response::import_response;
 use ptau_native::import_response::import_response_on_gpu;
 use ptau_native::keypair::HASH_BYTES;
 use ptau_native::log::{self, Level};
+use ptau_native::prepare_phase2::{self, prepare_phase2, Prepared};
 use ptau_native::rng::Rng;
 use ptau_native::secure::{protect_process, wipe_stack, Memory};
 use zeroize::{Zeroize, Zeroizing};
@@ -54,6 +55,15 @@ Usage:
     response. It does not verify the contribution: run `snarkjs powersoftau verify` on the
     new file.
 
+  ptau-native powersoftau prepare phase2 <powersoftau.ptau> <new_powersoftau.ptau> [options]
+  ptau-native pt2 <powersoftau.ptau> <new_powersoftau.ptau> [options]
+
+    Writes the `.ptau` file with the points in the Lagrange basis, as
+    `snarkjs powersoftau prepare phase2` does, and validates every point of the old
+    file. The new file is three times the old one, and a large ceremony needs a third of
+    the old one more while the command runs. Run `snarkjs powersoftau verify` on the new
+    file.
+
 Options:
   -n=<name>, --name=<name>      (new .ptau files only) a name for the contribution, written in
                                 the new file: 1 to 64 characters (most emoji count as two)
@@ -66,8 +76,9 @@ Options:
   --allow-swap                  (contributions only) run even if secrets could be written to
                                 swap space
   --gpu                         validate the points on the GPU, and multiply them there in a
-                                contribution (a build with the `gpu` feature); the file
-                                written is the same file
+                                contribution; in a preparation, compute the Lagrange points
+                                there (a build with the `gpu` feature); the file written is
+                                the same file
   -h, --help                    this text";
 
 /// A hash as snarkjs prints it: four lines of four groups of eight hexadecimal digits.
@@ -391,6 +402,50 @@ fn run_export(old: &Path, challenge: &Path, options: Options, threads: usize) ->
         .map_err(|e| format!("the challenge was written to {}, but its hashes could not be printed: {e}", challenge.display()))
 }
 
+fn run_prepare(old: &Path, new: &Path, options: Options, threads: usize) -> Result<(), String> {
+    no_secret_options(&options, "powersoftau prepare phase2")?;
+    if options.gpu && !cfg!(feature = "gpu") {
+        return Err("this program was built without the GPU backend (build it with `--features gpu`)".into());
+    }
+    if options.name.is_some() {
+        return Err("a preparation is not a contribution: it has no name".into());
+    }
+    // a file or a name that cannot be used is refused before the work, not after it
+    prepare_phase2::check_files(old, new).map_err(|e| match e {
+        contribute::Error::Ptau(_) => format!("{}: {e}", old.display()),
+        _ => e.to_string(),
+    })?;
+    #[cfg(feature = "gpu")]
+    let mut device = if options.gpu { Some(prepare_phase2::open_gpu().map_err(|e| e.to_string())?) } else { None };
+    #[cfg(feature = "gpu")]
+    let prepared = match device.as_mut() {
+        Some(device) => prepare_phase2::prepare_phase2_with(old, new, device, threads),
+        None => prepare_phase2(old, new, threads),
+    };
+    #[cfg(not(feature = "gpu"))]
+    let prepared = prepare_phase2(old, new, threads);
+    let prepared: Prepared = prepared.map_err(|e| match e {
+        contribute::Error::Ptau(_) | contribute::Error::Point { .. } => format!("{}: {e}", old.display()),
+        _ => e.to_string(),
+    })?;
+    let mut report = Report(String::new());
+    report.more(format_args!("Power: {}", prepared.power));
+    report.more(format_args!("Contributions: {}", prepared.contributions));
+    #[cfg(feature = "gpu")]
+    if let Some(device) = &device {
+        report.more(format_args!("Points transformed by the GPU: {}", device.points()));
+    }
+    report.more(format_args!("New file written to {}", new.display()));
+    let printed = io::stdout()
+        .write_all(report.0.as_bytes())
+        .map_err(|e| format!("the new file was written to {}, but that could not be printed: {e}", new.display()));
+    #[cfg(feature = "gpu")]
+    if let Some(Err(e)) = device.map(|device| device.close()) {
+        warn(format_args!("WARNING: the new file is complete, but the memory of the GPU could not be freed: {e}"));
+    }
+    printed
+}
+
 /// What an import prints when it succeeds: the two hashes that snarkjs prints.
 fn report_import(outcome: &PtauOutcome, new: &Path) -> String {
     let mut report = Report(String::new());
@@ -469,6 +524,9 @@ fn run() -> Result<(), String> {
         }
         ["powersoftau", "import", "response", old, response, new] | ["ptir", old, response, new] => {
             return run_import(Path::new(old), Path::new(response), Path::new(new), options, threads);
+        }
+        ["powersoftau", "prepare", "phase2", old, new] | ["pt2", old, new] => {
+            return run_prepare(Path::new(old), Path::new(new), options, threads);
         }
         ["powersoftau", "challenge", "contribute", curve, challenge] | ["ptcc", curve, challenge] => (curve, challenge, None),
         ["powersoftau", "challenge", "contribute", curve, challenge, response] | ["ptcc", curve, challenge, response] => {

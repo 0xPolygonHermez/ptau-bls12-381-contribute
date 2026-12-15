@@ -69,7 +69,7 @@ pub enum PtauError {
     /// The header is not the header of a BLS12-381 ceremony.
     NotBls12381,
     Power(u32),
-    /// The file was cut to a smaller power than the ceremony: it cannot take a contribution.
+    /// The file was cut to a smaller power than the ceremony.
     Reduced { power: u32, ceremony_power: u32 },
     SectionSize { section: u32, expected: u64, found: u64 },
     /// The records of the contributions cannot be read; the text says what is wrong.
@@ -99,7 +99,7 @@ impl std::fmt::Display for PtauError {
             PtauError::Power(power) => write!(f, "a ceremony of power {power} is not supported (1 to {MAX_POWER})"),
             PtauError::Reduced { power, ceremony_power } => write!(
                 f,
-                "the .ptau file was reduced from power {ceremony_power} to {power}: it cannot take a contribution"
+                "the .ptau file was reduced from power {ceremony_power} to {power}: a reduced file is not accepted"
             ),
             PtauError::SectionSize { section, expected, found } => {
                 write!(f, "section {section} of the .ptau file has {found} bytes instead of {expected}")
@@ -187,9 +187,47 @@ pub fn is_name(name: &str) -> bool {
 
 /// The start of a new `.ptau` file of 7 sections: the container and the header.
 pub fn write_start(file: &mut impl Write, power: u32) -> io::Result<()> {
+    write_start_of(file, power, SECTIONS_WRITTEN)
+}
+
+/// The start of a `.ptau` file with the sections of `prepare phase2` after the other 7.
+pub fn write_prepared_start(file: &mut impl Write, power: u32) -> io::Result<()> {
+    write_start_of(file, power, SECTIONS_WRITTEN + LAGRANGE_SECTIONS as u32)
+}
+
+/// Section 7 with the records of `old`, as they are in its file.
+pub fn write_old_records(file: &mut impl Write, old: &Ptau) -> io::Result<()> {
+    write_section_head(file, RECORDS_SECTION, 4 + old.records.len() as u64)?;
+    file.write_all(&old.contributions.to_le_bytes())?;
+    file.write_all(&old.records)
+}
+
+/// How many sections `prepare phase2` adds: the Lagrange points of the first four sections of
+/// points.
+pub const LAGRANGE_SECTIONS: usize = 4;
+
+/// The largest size of the Lagrange points of section `index` of `format::sections(power)`, as
+/// a power of two: all the points of the section, with one more for tauG1.
+pub fn lagrange_top(power: u32, index: usize) -> u32 {
+    assert!(index < LAGRANGE_SECTIONS);
+    power + u32::from(index == 0)
+}
+
+/// What comes before the Lagrange points of section `index` of `format::sections(power)`, and
+/// how many they are: those of every size from 1 to the largest.
+pub fn lagrange_head(power: u32, index: usize) -> ([u8; 12], u64) {
+    let s = sections(power)[index];
+    let points = (2u64 << lagrange_top(power, index)) - 1;
+    let mut head = [0u8; 12];
+    head[..4].copy_from_slice(&(PHASE2_SECTION + index as u32).to_le_bytes());
+    head[4..].copy_from_slice(&(points * s.uncompressed_point() as u64).to_le_bytes());
+    (head, points)
+}
+
+fn write_start_of(file: &mut impl Write, power: u32, sections: u32) -> io::Result<()> {
     file.write_all(&MAGIC)?;
     file.write_all(&VERSION.to_le_bytes())?;
-    file.write_all(&SECTIONS_WRITTEN.to_le_bytes())?;
+    file.write_all(&sections.to_le_bytes())?;
     write_section_head(file, HEADER_SECTION, HEADER_BYTES)?;
     file.write_all(&(FP_BYTES as u32).to_le_bytes())?;
     file.write_all(&P_LE)?;

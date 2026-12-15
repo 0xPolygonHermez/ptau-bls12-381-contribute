@@ -1,17 +1,18 @@
 # ptau-native
 
 A native program for the contribution to a [snarkjs](https://github.com/iden3/snarkjs)
-powers-of-tau ceremony on BLS12-381, and for the two conversions between the files of a
-contribution. It runs on the CPU or on an NVIDIA GPU and it writes the same files as
-snarkjs, byte for byte: a contribution given the same randomness, a conversion given the
-same files.
+powers-of-tau ceremony on BLS12-381, for the two conversions between the files of a
+contribution, and for the preparation of phase 2 that ends the ceremony. It runs on the CPU
+or on an NVIDIA GPU and it writes the same files as snarkjs, byte for byte: a contribution
+given the same randomness, a conversion or a preparation given the same files.
 
-Everything else in a ceremony stays with snarkjs: starting it, verifying every contribution,
-the beacon, preparing phase 2.
+Everything else in a ceremony stays with snarkjs: starting it, verifying every contribution
+and the final file, the beacon.
 
 At power 28 (2^28), the size of the ceremony it is meant for, a contribution takes 11
 minutes on an RTX 5090, against about 13 hours with snarkjs on the same machine, and the
-import of a response takes 10 minutes, against 4 hours ([Time](#time)).
+import of a response takes 10 minutes, against 4 hours. The preparation of phase 2 has run
+up to power 26, where it takes 26 minutes ([Time](#time)).
 
 ## The commands
 
@@ -37,7 +38,12 @@ conversions, which use no secret: before the contribution, `powersoftau export c
 writes the challenge file of a `.ptau` file, and after it `powersoftau import response`
 writes the next `.ptau` file from the response file.
 
-Each of the four commands writes the file that the snarkjs command of the same name writes,
+After the last contribution and the beacon, `powersoftau prepare phase2` writes the `.ptau`
+file that the setup of a circuit reads: the same file, with its points also in the Lagrange
+basis of every power of two up to the power of the ceremony. It uses no secret. The
+coordinator runs it once, and it is the longest step of a ceremony.
+
+Each of the five commands writes the file that the snarkjs command of the same name writes,
 so any step can be done with either program.
 
 With `powersoftau contribute`, the contributor runs one command and the coordinator only
@@ -74,6 +80,14 @@ At power 28:
 | Disk of the contributor | 310 GB | 390 GB (232 GB if the challenge file is downloaded instead of the `.ptau` file) |
 | Work left to the coordinator before verifying | none | `powersoftau import response`: 10 minutes with `--gpu` |
 
+At the end of the ceremony:
+
+```sh
+# coordinator
+ptau-native powersoftau prepare phase2 pot_beacon.ptau pot_final.ptau --gpu
+snarkjs powersoftau verify pot_final.ptau
+```
+
 `powersoftau contribute` and `powersoftau challenge contribute` lead to a `.ptau` file with
 the same points, the same public key and the same hashes, and `snarkjs powersoftau verify`
 treats the two alike. The files can still differ in a few bytes that no hash reads, as they
@@ -91,6 +105,12 @@ should be trusted without it, whichever command wrote the file:
 `powersoftau import response` validates the points of a response and does not verify that
 the response is a contribution ([Imported responses](#imported-responses)).
 
+The same holds for the file of `powersoftau prepare phase2`. With `--gpu`, the program does
+not compute again what the GPU returns: `snarkjs powersoftau verify` checks the new
+sections against the points of the ceremony, and the file is to be used only after it.
+For a prepared file that verification needs memory that grows with the power: more than
+the 62 GB of the machine of the figures at power 26 ([Time](#time)).
+
 ## Hardware requirements
 
 | | CPU only | With `--gpu` |
@@ -104,6 +124,13 @@ The table is for a contribution. At power 28, `powersoftau export challenge` and
 0.6 GB and 1.1 GB of GPU memory. The export needs 310 GB of disk, for the `.ptau` file and
 its challenge file, and the import 390 GB, for the old `.ptau` file, the response file and
 the new `.ptau` file.
+
+`powersoftau prepare phase2` used 0.16 GB of memory at power 18 on the CPU, and with
+`--gpu` 14.2 GB and 4.6 GB of GPU memory at power 26. Its memory is that of the largest
+transform it makes at once, which with `--gpu` is reached at power 25. Its output is three
+times its input, and for the largest sizes it keeps a work file of a third of the input
+beside it until it ends: at power 28, 154.6 GB of input, 463.9 GB of output and 51.5 GB of
+work file.
 
 The files are processed in chunks, so the memory does not grow with the power: only the
 disk does, and the files double with each power ([SPEC.md](docs/SPEC.md#5-files)).
@@ -143,6 +170,9 @@ ptau-native ptec <powersoftau.ptau> [challenge] [options]
 ptau-native powersoftau import response <powersoftau.ptau> <response> <new_powersoftau.ptau> [options]
 ptau-native ptir <powersoftau.ptau> <response> <new_powersoftau.ptau> [options]
 
+ptau-native powersoftau prepare phase2 <powersoftau.ptau> <new_powersoftau.ptau> [options]
+ptau-native pt2 <powersoftau.ptau> <new_powersoftau.ptau> [options]
+
   -n=<name>, --name=<name>      (new .ptau files only) a name for the contribution, written in
                                 the new file: 1 to 64 characters (most emoji count as two)
   -e=<text>, --entropy=<text>   (contributions only) a text of your choice, used as extra
@@ -154,18 +184,20 @@ ptau-native ptir <powersoftau.ptau> <response> <new_powersoftau.ptau> [options]
   --allow-swap                  (contributions only) run even if secrets could be written to
                                 swap space
   --gpu                         validate the points on the GPU, and multiply them there in a
-                                contribution (a build with the `gpu` feature); the file
-                                written is the same file
+                                contribution; in a preparation, compute the Lagrange points
+                                there (a build with the `gpu` feature); the file written is
+                                the same file
 ```
 
-The command names, the short names `ptc`, `ptcc`, `ptec` and `ptir`, and the options `-n`,
+The command names, the short names `ptc`, `ptcc`, `ptec`, `ptir` and `pt2`, and the options `-n`,
 `-e` and `-v` are those of snarkjs; `-t`, `--allow-swap` and `--gpu` are not in snarkjs. In
 `powersoftau challenge contribute` the curve is `bls12381` (or `bls12-381`, as in snarkjs),
 and without a response name, `.response` replaces the extension of the challenge name. In
 `powersoftau export challenge`, without a challenge name the file is `challenge`.
 
-The two conversions use no secret and ask for nothing. `powersoftau export challenge` takes
-`-t` and `-v` only, and `powersoftau import response` `-n`, `-t`, `-v` and `--gpu`.
+The two conversions and the preparation use no secret and ask for nothing.
+`powersoftau export challenge` takes `-t` and `-v` only, `powersoftau import response` `-n`,
+`-t`, `-v` and `--gpu`, and `powersoftau prepare phase2` `-t`, `-v` and `--gpu`.
 
 ### A contribution
 
@@ -218,6 +250,13 @@ the response file, and the "Next Challenge Hash" of the new `.ptau` file. The fi
 "Contribution Response Hash" that `powersoftau challenge contribute` printed, and
 `powersoftau contribute` prints both for the same contribution.
 
+### The preparation of phase 2
+
+`powersoftau prepare phase2` prints no hash: the new file has the records and the hashes
+of the old one. It validates every point of the old file, as a contribution does, and
+leaves no file if one is not valid. It does not look at what the records say: verify the
+old file first.
+
 ### All commands
 
 Nothing is printed while the program works. With `-v` it prints its progress, in `[DEBUG]`
@@ -228,7 +267,8 @@ the name of the file written.
 Every command writes its output under the name `<output>.partial` and renames it when it is
 complete, so a file with the output name is always a whole file. A command that stops
 removes the `.partial` file. A process that is killed leaves it: remove it by hand before
-the next run.
+the next run. So it is with the work file of `powersoftau prepare phase2`,
+`<output>.partial.work`.
 
 ## Time
 
@@ -262,13 +302,32 @@ for a contribution are estimates, and they depend on the machine: at power 20
 `snarkjs powersoftau contribute` took 189 s, and the estimate assumes that its time stays
 proportional to the number of points. snarkjs ran with Node 26.
 
+`powersoftau prepare phase2`, on the same machine:
+
+| Power | ptau-native with `--gpu` | ptau-native, CPU | snarkjs 0.8.0 |
+| --- | --- | --- | --- |
+| 18 | 6.7 s | 190.2 s (3 min 10 s) | 678.7 s (11 min 19 s) |
+| 23 | 178.5 s (2 min 59 s) | not run | not run |
+| 26 | 1,589.3 s (26 min 29 s) | not run | not run |
+
+The time grows a little faster than the number of points: a ceremony of power `p` takes
+about `p 2^p` multiplications of a point. The command has not run at power 28, for lack of
+disk on this machine: from the figure at power 26 it would take about 2 hours with
+`--gpu`, and from the one at power 18 snarkjs about 12 days. Both are estimates.
+
 `snarkjs powersoftau verify` took 34 minutes at power 28 on this machine. It does not
-depend on the command that made the contribution.
+depend on the command that made the contribution. On a prepared file it also checks the new
+sections, and for that it holds each size in memory: it took 380 s and 17.6 GB at power 23
+and 809 s and 30.6 GB at power 24, and at power 26 it was stopped when it reached 54 GB, in
+the second largest size of the first of the new sections.
 
 Every ptau-native file behind these figures was accepted by `snarkjs powersoftau verify`
 (the response files after `powersoftau import response`), or is byte-identical to one that
-was. The challenge file and the imported `.ptau` file are those that snarkjs wrote from the
-same input.
+was, but for the prepared file of power 26. The challenge file, the imported `.ptau` file
+and the prepared file of power 18 are those that snarkjs wrote from the same input. The
+prepared file of power 26 was checked with a program that is not in this repository: for
+each size of each new section, a random combination of its points against the same
+combination computed from the points of the ceremony.
 
 ## Secrets
 
@@ -335,21 +394,24 @@ one secret. `snarkjs powersoftau verify` does, on the new `.ptau` file.
 ## How it is tested
 
 ```sh
-cargo test --release                   # 142 tests
-cargo test --release --features gpu    # 188 tests, on a machine with the GPU
+cargo test --release                   # 162 tests
+cargo test --release --features gpu    # 210 tests, on a machine with the GPU
 cargo test --test residue              # the search for secrets, in the debug profile too
 ```
 
 - **Against snarkjs.** From files that snarkjs wrote with its randomness fixed (`.ptau`
-  files, challenge and response files, imported `.ptau` files, encodings, random draws, key
-  pairs, hash states), each command must write the same bytes, on the CPU and on the GPU.
+  files, challenge and response files, imported `.ptau` files, prepared files, encodings,
+  random draws, key pairs, hash states), each command must write the same bytes, on the CPU
+  and on the GPU. For `powersoftau prepare phase2`, also whatever the number of points that
+  its transform takes at a time.
 - **Bad input.** A point off the curve, outside the subgroup, at infinity or badly encoded,
   anywhere in a section, must be refused with its position and the reason, in a
-  contribution and in an import. So must a `.ptau` file that is truncated, reduced, of
+  contribution, in an import and in a preparation. So must a `.ptau` file that is truncated, reduced, of
   another curve, or whose points or last record were changed, and a response of another
   size or to another challenge.
-- **GPU against CPU.** Products, decoded points and refusals are compared between the two,
-  and the products with a third multiplication made of plain additions. A GPU made to fail
+- **GPU against CPU.** Products, decoded points, transforms and refusals are compared
+  between the two, the products with a third multiplication made of plain additions, and
+  the Lagrange points with the sum that defines them. A GPU made to fail
   on purpose must stop the contribution or the import.
 - **Secrets.** After contributions that succeed and contributions that are refused, with
   `powersoftau contribute` and with `powersoftau challenge contribute`, the memory of the
@@ -362,15 +424,19 @@ cargo test --test residue              # the search for secrets, in the debug pr
   imported `.ptau` file, on the CPU and on the GPU, are those of snarkjs; at power 13, a
   chain that mixes contributions of ptau-native and of snarkjs.
   `snarkjs powersoftau verify` accepts each `.ptau` file and lists the hashes that
-  ptau-native printed.
+  ptau-native printed. At powers 23 and 24, a file prepared with `--gpu`, which
+  `snarkjs powersoftau verify` accepts; at power 18 it is the file that snarkjs prepares.
+  At power 26, a file prepared with `--gpu` that snarkjs could not verify on this machine
+  ([Time](#time)).
 
 [DESIGN.md](docs/DESIGN.md#tests) says where the tests and their files are.
 
 ## Limits
 
-- BLS12-381 only, powers 1 to 28.
-- The contribution and its two conversions only: no verification ([Status](#status)), no
-  beacon.
+- BLS12-381 only, powers 1 to 28. `powersoftau prepare phase2` has run up to power 26, and
+  `snarkjs powersoftau verify` has verified its file up to power 24.
+- No verification ([Status](#status)) and no beacon.
+- `powersoftau prepare phase2` refuses a file cut to a smaller power than its ceremony.
 - Stricter than snarkjs on input. A contribution refuses a file with the point at infinity,
   and `powersoftau import response` a response with a point that is not valid. A `.ptau`
   file is refused when its records are not in the form snarkjs writes, and by
@@ -380,11 +446,12 @@ cargo test --test residue              # the search for secrets, in the debug pr
 
 ## Documentation
 
-- [docs/SPEC.md](docs/SPEC.md) specifies a contribution, the two conversions and their
-  files, precisely enough to write the same bytes, and lists every difference from snarkjs,
-  which is the reference.
+- [docs/SPEC.md](docs/SPEC.md) specifies a contribution, the two conversions, the
+  preparation of phase 2 and their files, precisely enough to write the same bytes, and
+  lists every difference from snarkjs, which is the reference.
 - [docs/DESIGN.md](docs/DESIGN.md) describes this program: the passes over the files, the
-  GPU backend, the handling of secrets in memory and the tests.
+  transform of the preparation, the GPU backend, the handling of secrets in memory and the
+  tests.
 
 ## Built on
 

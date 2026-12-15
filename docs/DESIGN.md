@@ -1,10 +1,11 @@
 # Design notes
 
-[SPEC.md](SPEC.md) specifies a contribution and its two conversions. This document
-describes how ptau-native computes them: the passes over the files, the two backends, the
-handling of secrets in memory and the tests. Nothing here changes the bytes of a file.
+[SPEC.md](SPEC.md) specifies a contribution, its two conversions and the preparation of
+phase 2. This document describes how ptau-native computes them: the passes over the files,
+the two backends, the handling of secrets in memory and the tests. Nothing here changes the
+bytes of a file.
 
-The program has four commands ([README](../README.md#the-commands)).
+The program has five commands ([README](../README.md#the-commands)).
 `powersoftau contribute` and `powersoftau challenge contribute` make a contribution. They
 draw the secrets the same way and validate and multiply the same points with the same code,
 and differ in the files around that work:
@@ -20,6 +21,10 @@ and differ in the files around that work:
 (`src/import_response.rs`) convert between those files and use no secret: the first writes
 the challenge file of a `.ptau` file, the second the new `.ptau` file from the old one and
 a response file.
+
+`powersoftau prepare phase2` (`src/prepare_phase2.rs`, `src/lagrange.rs`) is the last step
+of the ceremony, after the last contribution: it writes the `.ptau` file again with its
+points also in the Lagrange basis. It uses no secret either.
 
 ## `powersoftau contribute`
 
@@ -116,6 +121,72 @@ A response is the work of someone else, and the ceremony continues from the new 
 the validation, which snarkjs does not make at import. It is per point. Whether the
 response is a contribution to the challenge is the verifier's work
 ([SPEC §6.7](SPEC.md#67-powersoftau-import-response)).
+
+## `powersoftau prepare phase2`
+
+The new file is the old one with four more sections
+([SPEC §6.8](SPEC.md#68-powersoftau-prepare-phase2)). The header and the records are read
+first and the files are checked, as in a contribution, with the name of the work file
+(below). Then the five sections of points and the records are copied as they are.
+
+Every point is validated on the CPU, as a contribution validates its input: the file may
+come from someone else. The validation runs while the Lagrange points are computed, and
+with `--gpu` the two use different resources. A point that is not valid is transformed like
+the others: the arithmetic gives some point for it, which is lost with the file, since the
+new file gets its name only when every point has been validated. The transform stops at
+its next size when a point is refused, and that point is what the command reports, whatever
+else failed.
+
+Then, for each of the first four sections and for each size `2^k` up to its own, the
+Lagrange points of its first `2^k` points are computed and written at their place in the
+new file. The points are read from the new file, not again from the old one: they are the
+bytes that are validated. No size helps the next: each is computed from the points of the
+section.
+
+### The Lagrange points
+
+The Lagrange points of a size are a discrete Fourier transform whose values are points of
+the curve (`src/lagrange.rs`), and they are computed as the fast transform of numbers is.
+The points are placed in bit-reversed order and `k` steps follow. Step `j` takes the pairs
+`(a, b)` that are `2^(j-1)` places apart and writes `(a + [w] b, a - [w] b)`, where `w` is
+a power of `w_k^-1`. So a size `2^k` costs about `k 2^(k-1)` multiplications of a point by
+a number of 255 bits, and all the sizes of a ceremony of power 28 about 3.7 x 10^10: 27
+times the multiplications of a contribution. That is the work of the command.
+
+An `Engine` computes transforms on a bounded number of points: `CpuEngine` with blst on the
+worker threads, and with `--gpu` the GPU. A size within the capacity of the engine is read
+whole, transformed and written. A larger size `n = n1 n2` is transformed in two passes,
+with the point `i = i2 n1 + i1` and the result `u = u1 n2 + u2`. Since
+`w^(-i u) = (w^n1)^(-i2 u2) w^(-i1 u2) (w^n2)^(-i1 u1)`:
+
+1. for every `i1`, the transform of size `n2` over `i2`, which gives a point for each
+   `(i1, u2)`;
+2. for every `u2`, those points times `w^(-i1 u2) / n`, then their transform of size `n1`
+   over `i1`.
+
+Between the two passes the points are in a second file, `<output>.partial.work`, which is
+removed at the end. Both passes read and write runs of consecutive points, and the engine
+takes as many transforms at a time as fit in it. So the memory is bounded by the capacity
+of the engine, whatever the power: 2^20 points on the CPU, and with `--gpu` 2^25 points of
+G1 or 2^24 of G2.
+
+The CPU multiplies with blst's plain multiplication, which uses no endomorphism. The
+file does not depend on the engine, on its capacity or on the number of threads.
+
+### `powersoftau prepare phase2` with `--gpu`
+
+The points of a call stay on the GPU for all the steps of their transforms. The host sends
+them as blst stores them, with the table of the powers of the root and, in the second
+pass, one factor for each point. One GPU thread per pair computes a step (`gpu/apply.cu`):
+it multiplies `b`, adds and subtracts, and returns both points in affine form with one
+inversion for the two. The multiplication takes the number four bits at a time, from a
+table of the first 15 multiples of the point. The numbers are public, so nothing here has
+to be erased, and no memory is locked.
+
+Nothing that the GPU returns is computed again on the CPU. A preparation has no secret, and
+anyone can check its result: `snarkjs powersoftau verify` compares every size of sections
+12 to 15 with the points of sections 2 to 5. A prepared file is to be verified before it is
+used, as a contribution is.
 
 ## All commands
 
@@ -322,12 +393,13 @@ The files:
   (`tools/gen_ptau_fixtures.sh` makes them). `powersoftau export challenge` and
   `powersoftau import response` are compared with the challenge files and the imported
   `.ptau` files of the same directories (`tests/export_import.rs`,
-  `tests/cli_export_import.rs`). The program itself, with the randomness of the system
+  `tests/cli_export_import.rs`), and `powersoftau prepare phase2` with their prepared files
+  (`tests/prepare_phase2.rs`, `tests/cli_prepare.rs`). The program itself, with the randomness of the system
   replaced by that of the fixtures, must write their bytes too (`tests/cli_ptau.rs`). The
   BLAKE2b of `src/blake2b.rs` is checked against the `blake2` crate for every cut of the
   input.
-- **Bad input.** `tests/negative.rs`, `tests/ptau_negative.rs` and
-  `tests/export_import_negative.rs` change files that are right, one thing at a time, and
+- **Bad input.** `tests/negative.rs`, `tests/ptau_negative.rs`,
+  `tests/export_import_negative.rs` and `tests/prepare_phase2.rs` change files that are right, one thing at a time, and
   ask for the refusal, its position and its reason, and for a directory without a new file.
 - **GPU against CPU.** `tests/gpu.rs` compares the two backends: products, also with a
   third multiplication made of blst's plain additions, and decoded points, among them
@@ -336,7 +408,11 @@ The files:
   chunk: wrong products, a wrong coordinate, valid points refused, bad points accepted,
   points skipped, and in any chunk of an import the point that must be refused accepted.
   The unit tests of `src/import_response.rs` and `src/export_challenge.rs` also cut the
-  work of the CPU into chunks of a few points.
+  work of the CPU into chunks of a few points. Those of `src/lagrange.rs` compare the
+  transforms of the two engines, whatever the capacity and the number of launches, with the
+  sum that defines the Lagrange points and, on the GPU, with points at infinity, equal and
+  opposite points, numbers above `r` and points outside the subgroup. Those of
+  `src/prepare_phase2.rs` make the engine fail at each of its calls.
 - **Secrets.** `tests/residue.rs` searches the memory of the process for 8 consecutive
   bytes of any secret after a contribution, and `tests/gpu.rs` reads back the host buffer,
   the buffer on the GPU and the memory of the GPU threads, and searches every readable

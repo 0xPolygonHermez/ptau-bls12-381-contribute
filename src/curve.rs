@@ -278,6 +278,35 @@ impl Scalar {
         unsafe { blst_scalar_from_fr(out.as_mut_ptr().cast::<blst_scalar>(), &self.0) };
     }
 
+    /// 1 / self, for a scalar other than zero (zero gives zero).
+    pub fn inverse(&self) -> Scalar {
+        let mut out = Self::zero();
+        // SAFETY: both pointers are to initialized `blst_fr` values.
+        unsafe { blst_fr_eucl_inverse(&mut out.0, &self.0) };
+        out
+    }
+
+    /// -self.
+    pub fn opposite(&self) -> Scalar {
+        let mut out = Self::zero();
+        // SAFETY: both pointers are to initialized `blst_fr` values.
+        unsafe { blst_fr_cneg(&mut out.0, &self.0, true) };
+        out
+    }
+
+    /// self to the integer of the little-endian bytes `exponent`. Not for secret exponents: the
+    /// time depends on them.
+    pub fn power(&self, exponent: &[u8]) -> Scalar {
+        let mut out = Self::one();
+        for bit in (0..8 * exponent.len()).rev() {
+            out = out.mul(&out);
+            if (exponent[bit / 8] >> (bit % 8)) & 1 == 1 {
+                out.mul_assign(self);
+            }
+        }
+        out
+    }
+
     /// The value as 32 little-endian bytes, the form blst multiplies points by.
     pub fn to_le_bytes(&self) -> zeroize::Zeroizing<[u8; FR_BYTES]> {
         let mut s = blst_scalar { b: [0; 32] };
@@ -394,6 +423,15 @@ pub trait Group: sealed::Sealed + Copy + Send + Sync + 'static {
         Self::point_with_x(&lem[..Self::COORD], bytes[0] & 0x80 != 0).ok_or(EncodingError::NoSuchPoint)
     }
 
+    /// The sum of two points of the curve; either may be the point at infinity.
+    fn add(a: &Self::Affine, b: &Self::Affine) -> Self::Affine;
+    /// `p` times the integer of the 32 little-endian bytes `k`, for a point of the subgroup or
+    /// the point at infinity. It uses no endomorphism, so `k` need not be smaller than `r`; it
+    /// is slower than `mul`, and it is not for secrets. On the rest of the curve it is right
+    /// unless the point has a very small order (blst builds its table of multiples with an
+    /// addition that does not take the point at infinity): the points of order 3 of G1.
+    fn mul_any(p: &Self::Affine, k: &[u8; FR_BYTES]) -> Self::Affine;
+
     /// Checks that a decoded point can be the input of a contribution.
     fn validate(p: &Self::Affine) -> Result<Valid<Self>, PointError> {
         if Self::is_infinity(p) {
@@ -468,6 +506,34 @@ impl Group for G1 {
             blst_p1_to_affine(&mut out, &product);
         }
         scalar.b.zeroize();
+        out
+    }
+
+    fn add(a: &blst_p1_affine, b: &blst_p1_affine) -> blst_p1_affine {
+        let mut projective = blst_p1::default();
+        let mut sum = blst_p1::default();
+        let mut out = Self::infinity();
+        // SAFETY: the points are initialized values of the types blst expects.
+        unsafe {
+            blst_p1_from_affine(&mut projective, a);
+            blst_p1_add_or_double_affine(&mut sum, &projective, b);
+            blst_p1_to_affine(&mut out, &sum);
+        }
+        out
+    }
+
+    fn mul_any(p: &blst_p1_affine, k: &[u8; FR_BYTES]) -> blst_p1_affine {
+        let mut projective = blst_p1::default();
+        let mut product = blst_p1::default();
+        let mut out = Self::infinity();
+        // The unchecked multiplication is the plain windowed one, without the endomorphism.
+        // SAFETY: blst reads the 32 bytes of `k`, whose length in bits is given; the points are
+        // initialized locals.
+        unsafe {
+            blst_p1_from_affine(&mut projective, p);
+            blst_p1_unchecked_mult(&mut product, &projective, k.as_ptr(), 8 * FR_BYTES);
+            blst_p1_to_affine(&mut out, &product);
+        }
         out
     }
 
@@ -598,6 +664,34 @@ impl Group for G2 {
             blst_p2_to_affine(&mut out, &product);
         }
         scalar.b.zeroize();
+        out
+    }
+
+    fn add(a: &blst_p2_affine, b: &blst_p2_affine) -> blst_p2_affine {
+        let mut projective = blst_p2::default();
+        let mut sum = blst_p2::default();
+        let mut out = Self::infinity();
+        // SAFETY: the points are initialized values of the types blst expects.
+        unsafe {
+            blst_p2_from_affine(&mut projective, a);
+            blst_p2_add_or_double_affine(&mut sum, &projective, b);
+            blst_p2_to_affine(&mut out, &sum);
+        }
+        out
+    }
+
+    fn mul_any(p: &blst_p2_affine, k: &[u8; FR_BYTES]) -> blst_p2_affine {
+        let mut projective = blst_p2::default();
+        let mut product = blst_p2::default();
+        let mut out = Self::infinity();
+        // The unchecked multiplication is the plain windowed one, without the endomorphism.
+        // SAFETY: blst reads the 32 bytes of `k`, whose length in bits is given; the points are
+        // initialized locals.
+        unsafe {
+            blst_p2_from_affine(&mut projective, p);
+            blst_p2_unchecked_mult(&mut product, &projective, k.as_ptr(), 8 * FR_BYTES);
+            blst_p2_to_affine(&mut out, &product);
+        }
         out
     }
 
@@ -868,6 +962,46 @@ mod tests {
         assert!(G1::is_infinity(&G1::clear_cofactor(&order3)));
         assert!(G1::point_with_x(&fp_to_lem(&fp_from_u64(1)), false).is_none());
         assert!(G1::point_with_x(&fp_to_lem(&fp_from_u64(4)), true).is_some());
+    }
+
+    /// `add` and `mul_any` on the cases that formulas tend to miss, in both groups.
+    #[test]
+    fn sums_and_products_of_any_point() {
+        fn check<G: Group>() {
+            let g = G::generator();
+            let o = G::infinity();
+            let le = |v: u64| {
+                let mut k = [0u8; FR_BYTES];
+                k[..8].copy_from_slice(&v.to_le_bytes());
+                k
+            };
+            let two_g = G::add(&g, &g);
+            assert!(!G::is_infinity(&two_g) && G::is_on_curve(&two_g) && !G::equal(&two_g, &g));
+            assert!(G::equal(&G::mul_any(&g, &le(2)), &two_g));
+            assert!(G::equal(&G::mul_any(&g, &le(5)), &G::add(&G::add(&two_g, &two_g), &g)));
+            assert!(G::is_infinity(&G::add(&g, &G::opposite(&g))));
+            assert!(G::equal(&G::add(&g, &o), &g) && G::equal(&G::add(&o, &g), &g) && G::is_infinity(&G::add(&o, &o)));
+            assert!(G::is_infinity(&G::mul_any(&o, &le(7))) && G::is_infinity(&G::mul_any(&g, &le(0))));
+            assert!(G::equal(&G::mul_any(&g, &le(1)), &g));
+            // r - 1 gives the opposite, and the product agrees with `mul` on a valid point
+            let minus_one = Scalar::one().opposite();
+            assert!(G::equal(&G::mul_any(&g, &minus_one.to_le_bytes()), &G::opposite(&g)));
+            let k = Scalar::from_u64(0x1234_5678_9abc_def1).power(&[77]);
+            let valid = G::validate(&two_g).unwrap();
+            assert!(G::equal(&G::mul_any(&two_g, &k.to_le_bytes()), &G::mul(&valid, &k)));
+        }
+        check::<G1>();
+        check::<G2>();
+    }
+
+    #[test]
+    fn scalar_inverse_opposite_and_power() {
+        let a = Scalar::from_u64(987_654_321);
+        assert!(a.mul(&a.inverse()).0.l == Scalar::one().0.l);
+        assert!(a.opposite().opposite().0.l == a.0.l && a.opposite().0.l != a.0.l);
+        assert!(a.power(&[5]).0.l == a.mul(&a).mul(&a).mul(&a).mul(&a).0.l);
+        assert!(a.power(&[0, 1]).0.l == a.power(&[16]).power(&[16]).0.l);
+        assert!(a.power(&[]).0.l == Scalar::one().0.l);
     }
 
     #[test]

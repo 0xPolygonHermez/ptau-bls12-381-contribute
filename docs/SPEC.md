@@ -16,9 +16,14 @@ It also specifies the two commands that convert between these files. They use no
 - `powersoftau import response` writes the new `.ptau` file from the old one and a response
   file (§6.7).
 
+And it specifies the command that ends phase 1. It uses no secret either:
+
+- `powersoftau prepare phase2` writes the `.ptau` file that the setup of a circuit reads:
+  the input file, and its points in the Lagrange basis (§6.8).
+
 §5 says what these files are. An implementation that follows this document writes the file
 that the snarkjs command writes, byte for byte: a contribution for the same random input, a
-conversion for the same files.
+conversion or a preparation for the same files.
 
 The reference is snarkjs 0.8.0, with the libraries it installs (ffjavascript 0.4.0,
 wasmcurves 0.3.0, @noble/hashes 1.7.1). For
@@ -561,6 +566,53 @@ For a response made by `powersoftau challenge contribute`, the new file has the 
 `rh` and `nch` of the file that `powersoftau contribute` writes for the same contribution,
 and their records differ at most in the 16 bytes of §6.5.
 
+### 6.8 `powersoftau prepare phase2`
+
+Input: a `.ptau` file. Output: a `.ptau` file with the same content and four more sections,
+which hold the points of sections 2 to 5 in the Lagrange basis of every power of two up to
+the size of the section. It uses no secret.
+
+For `0 <= k <= 32` let `n = 2^k` and
+
+```
+w_k = 5^((r - 1) / 2^k) mod r
+```
+
+a primitive `n`-th root of unity of the field of `r` elements (`r - 1 = 2^32 t` with `t`
+odd, and 5 is not a square). The Lagrange points of size `n` of the points `T_0, ...,
+T_(n-1)` are
+
+```
+L_i = [1/n] ( [w_k^(-i*0)] T_0 + [w_k^(-i*1)] T_1 + ... + [w_k^(-i*(n-1))] T_(n-1) ),   0 <= i < n
+```
+
+with the exponents and `1/n` taken in that field. When `T_j = [tau^j] T_0`, `L_i` is
+`[l_i(tau)] T_0`, where `l_i` is the polynomial of degree smaller than `n` that is 1 at
+`w_k^i` and 0 at the other powers of `w_k`.
+
+The output file, with `N = 2^power`:
+
+1. The first 12 bytes of §5.3, with 11 as the number of sections.
+2. Section 1 with the ceremony power equal to the power, then sections 2 to 7 with the bytes
+   they have in the input, in this order.
+3. Sections 12 to 15, in this order. Each is, for `k = 0, 1, ...` up to its last size, the
+   `2^k` Lagrange points of size `2^k` of the first `2^k` points of its source section,
+   `L_0` first, in LEM:
+
+| Section | Source | Sizes | Bytes |
+| --- | --- | --- | --- |
+| 12 | section 2, tauG1 | `2^0` to `2^(power+1)` | `96 (4N - 1)` |
+| 13 | section 3, tauG2 | `2^0` to `2^power` | `192 (2N - 1)` |
+| 14 | section 4, alphaTauG1 | `2^0` to `2^power` | `96 (2N - 1)` |
+| 15 | section 5, betaTauG1 | `2^0` to `2^power` | `96 (2N - 1)` |
+
+Section 2 has `2N - 1` points: for the size `2^(power+1)` the last point, `T_(2N-1)`, is
+`O`.
+
+Every point of sections 2 to 6 is valid (§6.3), or the command stops. The records of
+section 7 are not interpreted: a beacon and a contribution are prepared alike. An input
+that already has sections 12 to 15 gives the same output as the input without them.
+
 ## 7. Differences from snarkjs
 
 For a file that snarkjs wrote from valid points, the output is the same file. The
@@ -630,6 +682,18 @@ In `powersoftau import response`:
 | A last record whose next challenge hash is 64 bytes `ff` | the first 64 bytes of the response are taken as the challenge hash | the import stops |
 | Options | `-n`, `-v`, `-nopoints`, `-nocheck` | `-n`, `-v`, `-t`, `--gpu`; `-nopoints`, which writes a file without its points, and `-nocheck`, which changes nothing in snarkjs 0.8.0, are not offered |
 
+`powersoftau prepare phase2` reads its `.ptau` file as `powersoftau contribute` reads the
+old file and writes its output as it writes the new one: the rows of the power, writing the
+output, the public key of the last record, a record of the old file and the container hold
+for it too. Besides:
+
+| Subject | snarkjs 0.8.0 | ptau-native |
+| --- | --- | --- |
+| The points of sections 2 to 6 | used without a check | validated (§6.3): a point that is not valid, or the point at infinity, stops the command |
+| A file cut to a smaller power than its ceremony | prepared, and written as a ceremony of the smaller power | refused |
+| Files written | the output | the output, and for the sizes that are transformed in two passes (DESIGN.md) a second file, `<name>.partial.work`, removed at the end; a file of that name stops the command |
+| Options | `-v` | also `-t`, `--gpu` |
+
 ## 8. Security considerations
 
 - **Trust model.** The parameters that a ceremony produces are sound if at least one
@@ -690,7 +754,9 @@ each with `snarkjs powersoftau contribute`, with the same `e`, the random texts
 `first contributor` and `second contributor` and the names `one` and `two`; `p03_beacon`
 adds a beacon to `p03_0002` and `p03_after_beacon` a contribution to that (random text
 `after the beacon`, name `after`); `p03_prepared` is `p03_0002` after `prepare phase2`, and
-`p03_reduced` a file cut to a power of 2. Next to each file that can take a contribution is
+`p03_reduced` a file cut to a power of 2. `p01_0001_prepared`, `p03_0001_prepared`,
+`p03_chained_imported_prepared` and `p03_beacon_prepared` are what
+`snarkjs powersoftau prepare phase2` writes from the file of that name. Next to each file that can take a contribution is
 the challenge that snarkjs exports from it. With powers as arguments the script writes the
 same chain for each, and three files more: `imported`, the first contribution made with
 `snarkjs powersoftau challenge contribute` and `snarkjs powersoftau import response`, the
