@@ -140,7 +140,7 @@ disk does, and the files double with each power ([SPEC.md](docs/SPEC.md#5-files)
 
 The program is developed and tested on Linux x86-64, with one GPU model ([Build](#build)).
 On macOS (Apple silicon) it builds and runs on the CPU: a contribution there needs
-`--allow-swap` ([Secrets](#secrets)) and has been tried up to power 24 only.
+`--allow-swap` ([Secrets](#secrets)). Contributions of power 28 have been made there.
 
 ## Build
 
