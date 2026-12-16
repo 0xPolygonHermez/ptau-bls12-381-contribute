@@ -1204,7 +1204,7 @@ mod tests {
             let mut device = Device::open(8).unwrap();
             let cut = Cut { threads: 2, chunk_points: 8 };
             let (mut found, mut missed) = (Vec::new(), 0);
-            for run in 0..48 {
+            for run in 0..96 {
                 let right = run % 8;
                 device.fault = Some((0, Fault::WrongProductsBut(right)));
                 match contribute_cut(&old, &new, Some("two"), &mut fixed_rng("second contributor"), cut, Some(&mut device)) {
@@ -1221,9 +1221,11 @@ mod tests {
                     other => panic!("{other:?}"),
                 }
             }
-            eprintln!("found {} of 48, missed {missed}: {found:?}", found.len());
-            // 42 of 48 are expected; that every run finds one is possible and says nothing
-            assert!(found.len() >= 30, "found {} missed {missed}", found.len());
+            eprintln!("found {} of 96, missed {missed}: {found:?}", found.len());
+            // Point 0 is the generator and its factor is 1, so its wrong product is the right one
+            // too: a run misses with probability 1/8 or 2/8, 73.5 of 96 find one on average, and
+            // fewer than half do with probability below 10^-8.
+            assert!(found.len() >= 48, "found {} missed {missed}", found.len());
             let distinct: std::collections::BTreeSet<_> = found.iter().collect();
             assert!(distinct.len() >= 5, "{distinct:?}");
             device.close().unwrap();
