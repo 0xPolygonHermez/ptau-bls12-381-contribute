@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 
 use zeroize::Zeroize;
 
-use crate::curve::{Group, PointError, FR_BYTES};
+use crate::curve::{Group, PointError, FP_BYTES, FR_BYTES};
 
 // the device reads the limbs of a coordinate as pairs of 32-bit words, lowest first
 #[cfg(not(target_endian = "little"))]
@@ -28,6 +28,9 @@ extern "C" {
     fn ptau_gpu_read_stacks(out: *mut u32, n: usize, write: c_int, value: u32) -> c_int;
     fn ptau_gpu_close(context: *mut c_void) -> c_int;
     fn ptau_gpu_error(code: c_int) -> *const c_char;
+    fn ptau_transform_open(capacity: usize, pairs_per_launch: usize, out: *mut *mut c_void) -> c_int;
+    fn ptau_transform_run(context: *mut c_void, group: c_int, points: *mut c_void, n: usize, factors: *const c_void, twiddles: *const c_void, log_size: u32) -> c_int;
+    fn ptau_transform_close(context: *mut c_void) -> c_int;
 }
 
 // what the device writes for each point; anything else means it did not do its work
@@ -319,5 +322,91 @@ impl Drop for Device {
             // SAFETY: the context is open and is not used after this.
             let _ = unsafe { ptau_gpu_close(self.context) };
         }
+    }
+}
+
+/// Pairs of points that one launch of a step of a transform takes.
+const TRANSFORM_PAIRS_PER_LAUNCH: usize = 1 << 22;
+
+/// The device as the engine of the Lagrange points (`lagrange::Engine`): it multiplies points by
+/// public factors and transforms runs of points. Nothing it is given is secret.
+pub struct Transformer {
+    context: *mut c_void,
+    capacity: usize,
+    points: u64,
+}
+
+impl Transformer {
+    /// Device memory for `capacity` points of G2 at a time, or twice as many of G1. `capacity`
+    /// is a power of two that fits in 31 bits.
+    pub fn open(capacity: usize) -> Result<Transformer, Error> {
+        Transformer::open_with_launches(capacity, TRANSFORM_PAIRS_PER_LAUNCH)
+    }
+
+    /// `open`, with each step of a transform given to the device `pairs_per_launch` pairs at a
+    /// time. What the device computes does not depend on it.
+    pub fn open_with_launches(capacity: usize, pairs_per_launch: usize) -> Result<Transformer, Error> {
+        assert!(capacity.is_power_of_two() && capacity <= 1 << 30 && (1..=1 << 30).contains(&pairs_per_launch));
+        let mut context = std::ptr::null_mut();
+        // SAFETY: `context` is a valid place for the pointer the function writes.
+        let code = unsafe { ptau_transform_open(capacity, pairs_per_launch, &mut context) };
+        let transformer = Transformer { context, capacity, points: 0 };
+        check(code)?; // on failure `transformer` is dropped, which frees what was allocated
+        Ok(transformer)
+    }
+
+    /// The most points of `G` that a call takes.
+    pub fn capacity<G: Group>(&self) -> usize {
+        self.capacity * 2 * FP_BYTES / G::COORD
+    }
+
+    /// How many points the device has transformed, counted once for each call that took them.
+    pub fn points(&self) -> u64 {
+        self.points
+    }
+
+    /// What `lagrange::Engine::transform` says, on the device.
+    ///
+    /// Nothing here checks what the caller must ensure: coordinates smaller than p. Otherwise
+    /// the answer is wrong, though no memory is misused.
+    pub fn run<G: Group>(&mut self, points: &mut [G::Affine], factors: Option<&[[u8; FR_BYTES]]>, m: u32, twiddles: &[[u8; FR_BYTES]]) -> Result<(), Error> {
+        assert!(m < 32 && points.len() % (1 << m) == 0 && twiddles.len() == (1 << m) / 2);
+        assert!(points.len() <= self.capacity::<G>());
+        assert!(factors.is_none_or(|factors| factors.len() == points.len()));
+        let group = (G::COORD / FP_BYTES) as c_int;
+        let factors = factors.map_or(std::ptr::null(), |factors| factors.as_ptr().cast::<c_void>());
+        // SAFETY: the context is open. The device reads and writes `points.len()` points of the
+        // group, which is what `points` holds (`Group` is sealed: `Affine` is two coordinates
+        // of `COORD` bytes); it reads one scalar for each point from `factors`, if it is not
+        // null, and half of 2^m scalars from `twiddles`: the lengths asserted above.
+        check(unsafe { ptau_transform_run(self.context, group, points.as_mut_ptr().cast(), points.len(), factors, twiddles.as_ptr().cast(), m) })?;
+        self.points += points.len() as u64;
+        Ok(())
+    }
+
+    /// Frees the device memory. Dropping the value does the same but cannot report a failure.
+    pub fn close(mut self) -> Result<(), Error> {
+        let context = std::mem::replace(&mut self.context, std::ptr::null_mut());
+        // SAFETY: the context is open, and it is closed once: `drop` sees a null pointer.
+        check(unsafe { ptau_transform_close(context) })
+    }
+}
+
+impl Drop for Transformer {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            // SAFETY: the context is open and is not used after this.
+            let _ = unsafe { ptau_transform_close(self.context) };
+        }
+    }
+}
+
+impl<G: Group> crate::lagrange::Engine<G> for Transformer {
+    fn capacity(&self) -> usize {
+        Transformer::capacity::<G>(self)
+    }
+
+    fn transform(&mut self, points: &mut [G::Affine], factors: Option<&[[u8; FR_BYTES]]>, m: u32, twiddles: &[[u8; FR_BYTES]]) -> Result<(), crate::contribute::Error> {
+        self.run::<G>(points, factors, m, twiddles).map_err(|e| crate::contribute::Error::Device(e.to_string()))
     }
 }

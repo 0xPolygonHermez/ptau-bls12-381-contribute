@@ -8,6 +8,8 @@
 # `powersoftau truncate` cuts to a power of 2. At both powers also fresh_imported and
 # chained_imported: what `powersoftau import response` writes from 0000 and from 0001 with the
 # responses of tests/oracle (tools/gen_oracle.sh), the first under the name `fresh`.
+# p01_0001, p03_0001, p03_chained_imported and p03_beacon also have their file after `prepare phase2`,
+# `<name>_prepared`.
 # With powers, for each of them 0000, 0001 and 0002, and 0002 has no name; then imported, which
 # is the contribution of 0001 made with `challenge contribute` and `import response` (from a
 # power of 14 on, snarkjs leaves other bytes in the unused part of the hash state of the
@@ -64,6 +66,9 @@ $SJ powersoftau export challenge "$OUT/p03_beacon.ptau" "$OUT/p03_beacon.challen
 $SJ_FIXED powersoftau contribute "$OUT/p03_beacon.ptau" "$OUT/p03_after_beacon.ptau" --name=after -e="after the beacon" >/dev/null 2>&1
 $SJ powersoftau export challenge "$OUT/p03_after_beacon.ptau" "$OUT/p03_after_beacon.challenge" >/dev/null
 $SJ powersoftau prepare phase2 "$OUT/p03_0002.ptau" "$OUT/p03_prepared.ptau" >/dev/null 2>&1
+for STEM in p01_0001 p03_0001 p03_chained_imported p03_beacon; do
+    $SJ powersoftau prepare phase2 "$OUT/$STEM.ptau" "$OUT/${STEM}_prepared.ptau" >/dev/null 2>&1
+done
 cp "$OUT/p03_prepared.ptau" "$WORK/t.ptau"
 (cd "$WORK" && $SJ powersoftau truncate t.ptau >/dev/null 2>&1)
 cp "$WORK/t_02.ptau" "$OUT/p03_reduced.ptau"

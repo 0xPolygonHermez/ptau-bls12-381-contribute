@@ -279,8 +279,159 @@ DEVICE void decode(affine_t<F>* points, uint8_t* status, size_t i) {
     status[i] = verdict;
 }
 
+// ---- Lagrange points (docs/DESIGN.md, "The Lagrange points") -----------------------------------
+// Nothing below is secret, and every point may be the point at infinity, (0, 0) in affine form.
+
+template<class F> DEVICE bool is_infinity(const affine_t<F>& q) { return f_is_zero(q.x) && f_is_zero(q.y); }
+
+DEVICE bool is_one(const uint32_t* k) {
+    uint32_t rest = 0;
+    for (int i = 1; i < 8; i++) rest |= k[i];
+    return k[0] == 1 && rest == 0;
+}
+
+// p = p + q, for any two points. Formulas add-2008-s of the Explicit-Formulas Database for these
+// coordinates, plus the cases they do not cover: a point at infinity, p = q and p = -q.
+template<class F> __device__ __noinline__ void add_points(point_t<F>& p, const point_t<F>& q) {
+    if (is_infinity(q)) return;
+    if (is_infinity(p)) {
+        p = q;
+        return;
+    }
+    F u1 = f_mul(p.x, q.zz);
+    F s1 = f_mul(p.y, q.zzz);
+    F h = f_sub(f_mul(q.x, p.zz), u1);
+    F r = f_sub(f_mul(q.y, p.zzz), s1);
+    if (!f_is_zero(h)) {
+        F hh = f_sqr(h);
+        F hhh = f_mul(h, hh);
+        F t = f_mul(u1, hh);
+        F x3 = f_sub(f_sub(f_sub(f_sqr(r), hhh), t), t);
+        p.y = f_sub(f_mul(r, f_sub(t, x3)), f_mul(s1, hhh));
+        p.x = x3;
+        p.zz = f_mul(f_mul(p.zz, q.zz), hh);
+        p.zzz = f_mul(f_mul(p.zzz, q.zzz), hhh);
+    } else if (f_is_zero(r)) {
+        double_point(p);
+    } else {
+        set_infinity(p);
+    }
+}
+
+// out = k q, for any k of 256 bits given as eight 32-bit words, lowest first, and an affine q
+// other than infinity. Four bits of k at a time, with the multiples of q up to 15: every thread
+// does the same doublings and at most one addition after them, whatever its k, so the threads
+// of a block wait for each other less than with one bit at a time. Not for secrets.
+template<class F> __device__ __noinline__ void multiply_public(point_t<F>& out, const affine_t<F>& q, const uint32_t* k) {
+    point_t<F> multiples[15]; // multiples[d - 1] = d q
+    set_affine(multiples[0], q);
+    for (int d = 2; d <= 15; d++) {
+        if (d & 1) {
+            multiples[d - 1] = multiples[d - 2];
+            add_point(multiples[d - 1], q);
+        } else {
+            multiples[d - 1] = multiples[d / 2 - 1];
+            double_point(multiples[d - 1]);
+        }
+    }
+    set_infinity(out);
+    for (int i = 63; i >= 0; i--) {
+        for (int j = 0; j < 4; j++) double_point(out);
+        uint32_t d = (k[i >> 3] >> (4 * (i & 7))) & 15;
+        if (d != 0) add_points(out, multiples[d - 1]);
+    }
+}
+
+// The affine form of p, which is not infinity, from 1 / p.zzz.
+template<class F> DEVICE void to_affine_with(affine_t<F>& out, const point_t<F>& p, const F& inverse_zzz) {
+    F inverse_z = f_mul(inverse_zzz, p.zz);
+    out.x = f_mul(p.x, f_sqr(inverse_z));
+    out.y = f_mul(p.y, inverse_zzz);
+}
+
+// The affine forms of p and q, with one inversion for the two when neither is infinity.
+template<class F> DEVICE void to_affine_both(affine_t<F>& out_p, const point_t<F>& p, affine_t<F>& out_q, const point_t<F>& q) {
+    if (is_infinity(p) || is_infinity(q)) {
+        to_affine(out_p, p);
+        to_affine(out_q, q);
+        return;
+    }
+    F inverse = f_inverse(f_mul(p.zzz, q.zzz));
+    to_affine_with(out_p, p, f_mul(inverse, q.zzz));
+    to_affine_with(out_q, q, f_mul(inverse, p.zzz));
+}
+
+// Point i times its factor.
+template<class F> DEVICE void scale(affine_t<F>* points, const uint32_t* factors, size_t i) {
+    const uint32_t* k = factors + 8 * i;
+    affine_t<F> q = points[i];
+    if (is_infinity(q) || is_one(k)) return;
+    point_t<F> t;
+    multiply_public(t, q, k);
+    to_affine(points[i], t);
+}
+
+// (a, b) becomes (a + k b, a - k b).
+template<class F> DEVICE void butterfly(affine_t<F>& first, affine_t<F>& second, const uint32_t* k) {
+    affine_t<F> a = first;
+    affine_t<F> b = second;
+    point_t<F> sum;
+    if (is_infinity(b)) {
+        set_infinity(sum);
+    } else if (is_one(k)) {
+        set_affine(sum, b);
+    } else {
+        multiply_public(sum, b, k);
+    }
+    point_t<F> difference = sum; // then its opposite: infinity stays infinity
+    F zero;
+    f_set_zero(zero);
+    difference.y = f_sub(zero, difference.y);
+    if (!is_infinity(a)) {
+        add_point(sum, a);
+        add_point(difference, a);
+    }
+    to_affine_both(first, sum, second, difference);
+}
+
+// Pair i of one step of a transform on runs of 2 * half points: places j and j + half of its
+// run, with the factor j * stride of the table.
+template<class F> DEVICE void step(affine_t<F>* points, const uint32_t* twiddles, size_t i, size_t half, size_t stride) {
+    size_t j = i % half;
+    size_t a = i / half * 2 * half + j;
+    butterfly(points[a], points[a + half], twiddles + 8 * (j * stride));
+}
+
 } // namespace
 #endif // __CUDA_ARCH__
+
+__global__ void scale_g1(void* points, const uint32_t* factors, uint32_t n) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) scale((affine_t<fp_t>*)points, factors, i);
+#endif
+}
+
+__global__ void scale_g2(void* points, const uint32_t* factors, uint32_t n) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) scale((affine_t<fp2_t>*)points, factors, i);
+#endif
+}
+
+__global__ void step_g1(void* points, const uint32_t* twiddles, uint32_t first, uint32_t count, uint32_t half, uint32_t stride) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) step((affine_t<fp_t>*)points, twiddles, (size_t)first + i, half, stride);
+#endif
+}
+
+__global__ void step_g2(void* points, const uint32_t* twiddles, uint32_t first, uint32_t count, uint32_t half, uint32_t stride) {
+#ifdef __CUDA_ARCH__
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) step((affine_t<fp2_t>*)points, twiddles, (size_t)first + i, half, stride);
+#endif
+}
 
 __global__ void decode_g1(void* points, uint8_t* status, uint32_t n) {
 #ifdef __CUDA_ARCH__
@@ -470,6 +621,94 @@ int ptau_gpu_close(void* context) {
     cudaError_t freed = cudaFreeHost(c->host_scalars);
     if (e == cudaSuccess) e = freed;
     delete c;
+    return e;
+}
+
+// ---- Lagrange points: host side ----------------------------------------------------------------
+
+namespace {
+
+// The kernels of a transform count points and pairs in 32 bits.
+const size_t TRANSFORM_LIMIT = (size_t)1 << 30;
+
+// Device buffers for `capacity` points of group 2, or twice as many of group 1, and for one
+// scalar for each point of group 1: the factors of the points, then the table of a transform.
+// A step is given to the device `launch` pairs at a time.
+struct transform_t {
+    size_t capacity;
+    size_t launch;
+    void* points;
+    uint32_t* scalars;
+};
+
+} // namespace
+
+int ptau_transform_open(size_t capacity, size_t pairs_per_launch, void** out) {
+    transform_t* t = new (std::nothrow) transform_t{capacity, pairs_per_launch, nullptr, nullptr};
+    *out = t;
+    if (t == nullptr) return cudaErrorMemoryAllocation;
+    if (capacity == 0 || capacity > TRANSFORM_LIMIT || pairs_per_launch == 0 || pairs_per_launch > TRANSFORM_LIMIT) return cudaErrorInvalidValue;
+    cudaError_t e = cudaMalloc(&t->points, capacity * point_bytes(2));
+    if (e != cudaSuccess) return e;
+    return cudaMalloc(&t->scalars, 2 * capacity * SCALAR_BYTES);
+}
+
+// Takes `n` points of group 1 or 2, in runs of 2^log_size, and returns them transformed: first
+// each point times its factor, if `factors` is given (n scalars), then each run, which holds its
+// points in bit-reversed order, becomes its transform with the table `twiddles`, the 2^log_size / 2
+// inverse powers of the root. Scalars are 32 little-endian bytes.
+int ptau_transform_run(void* context, int group, void* points, size_t n, const void* factors, const void* twiddles, unsigned log_size) {
+    transform_t* t = (transform_t*)context;
+    size_t size = (size_t)1 << log_size;
+    if ((group != 1 && group != 2) || log_size > 31 || n > t->capacity * (group == 1 ? 2 : 1) || n % size != 0) return cudaErrorInvalidValue;
+    if (n == 0) return cudaSuccess;
+    cudaError_t e = cudaMemcpy(t->points, points, n * point_bytes(group), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess && factors != nullptr) {
+        e = cudaMemcpy(t->scalars, factors, n * SCALAR_BYTES, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) {
+            unsigned blocks = (unsigned)((n + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK);
+            if (group == 1) {
+                scale_g1<<<blocks, THREADS_PER_BLOCK>>>(t->points, t->scalars, (uint32_t)n);
+            } else {
+                scale_g2<<<blocks, THREADS_PER_BLOCK>>>(t->points, t->scalars, (uint32_t)n);
+            }
+            e = cudaGetLastError();
+            cudaError_t finished = cudaDeviceSynchronize(); // the factors are replaced by the table next
+            if (e == cudaSuccess) e = finished;
+        }
+    }
+    if (e == cudaSuccess && log_size > 0) e = cudaMemcpy(t->scalars, twiddles, size / 2 * SCALAR_BYTES, cudaMemcpyHostToDevice);
+    for (unsigned level = 1; e == cudaSuccess && level <= log_size; level++) {
+        size_t half = (size_t)1 << (level - 1);
+        size_t stride = size >> level;
+        size_t pairs = n / 2;
+        // launches on one stream run one after the other, so a step starts after the one before it
+        for (size_t first = 0; e == cudaSuccess && first < pairs; first += t->launch) {
+            size_t count = pairs - first < t->launch ? pairs - first : t->launch;
+            unsigned blocks = (unsigned)((count + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK);
+            if (group == 1) {
+                step_g1<<<blocks, THREADS_PER_BLOCK>>>(t->points, t->scalars, (uint32_t)first, (uint32_t)count, (uint32_t)half, (uint32_t)stride);
+            } else {
+                step_g2<<<blocks, THREADS_PER_BLOCK>>>(t->points, t->scalars, (uint32_t)first, (uint32_t)count, (uint32_t)half, (uint32_t)stride);
+            }
+            e = cudaGetLastError();
+        }
+    }
+    cudaError_t finished = cudaDeviceSynchronize();
+    if (e == cudaSuccess) e = finished;
+    if (e == cudaSuccess) e = cudaMemcpy(points, t->points, n * point_bytes(group), cudaMemcpyDeviceToHost);
+    return e;
+}
+
+int ptau_transform_close(void* context) {
+    transform_t* t = (transform_t*)context;
+    cudaError_t e = cudaDeviceSynchronize();
+    void* buffers[] = {t->points, t->scalars};
+    for (void* buffer : buffers) {
+        cudaError_t freed = cudaFree(buffer); // freeing a null pointer is allowed
+        if (e == cudaSuccess) e = freed;
+    }
+    delete t;
     return e;
 }
 

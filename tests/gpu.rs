@@ -18,7 +18,7 @@ const R_MINUS_1: &str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfefffffff
 const R: &str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001";
 
 trait Slow: Group {
-    /// The sum of two points, any two, by blst's complete addition.
+    /// The sum of two points, any two, by blst's complete addition: the tests' own, not `Group::add`.
     fn add(a: &Self::Affine, b: &Self::Affine) -> Self::Affine;
     /// A prime l that divides the cofactor, and the number of points of the curve without its
     /// factors l: a point times that number has an order that is a power of l.
@@ -68,9 +68,9 @@ fn slow_mul<G: Slow>(p: &G::Affine, k_be: &[u8]) -> G::Affine {
     let mut acc = G::infinity();
     for byte in k_be {
         for bit in (0..8).rev() {
-            acc = G::add(&acc, &acc);
+            acc = <G as Slow>::add(&acc, &acc);
             if (byte >> bit) & 1 == 1 {
-                acc = G::add(&acc, p);
+                acc = <G as Slow>::add(&acc, p);
             }
         }
     }
@@ -226,8 +226,8 @@ fn refusals_equal_the_cpu<G: Slow>() {
         // addition: the same point, its opposite and infinity
         let small = point_of_order::<G>(*order, cofactor, &mut counter);
         bad.push((format!("order {order}"), small));
-        bad.push((format!("twice a point of order {order}"), G::add(&small, &small)));
-        bad.push((format!("a point of the group plus one of order {order}"), G::add(&good, &small)));
+        bad.push((format!("twice a point of order {order}"), <G as Slow>::add(&small, &small)));
+        bad.push((format!("a point of the group plus one of order {order}"), <G as Slow>::add(&good, &small)));
     }
 
     let mut device = Device::open(64).unwrap();
@@ -663,7 +663,7 @@ fn decoding_equals_the_cpu<G: Slow>(vectors_key: &str) {
     for (order, cofactor) in G::SMALL_ORDERS {
         let small = point_of_order::<G>(*order, cofactor, &mut counter);
         cases.push((format!("order {order}"), x_alone::<G>(&small), Some(small)));
-        let sum = G::add(&good, &small);
+        let sum = <G as Slow>::add(&good, &small);
         cases.push((format!("a point of the group plus one of order {order}"), x_alone::<G>(&sum), Some(sum)));
     }
     // the 64 smallest x, with snarkjs's word on whether a point has each

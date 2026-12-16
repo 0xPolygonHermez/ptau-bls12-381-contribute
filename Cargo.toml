@@ -1,9 +1,9 @@
 [package]
 name = "ptau-native"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Native powers-of-tau contribution, challenge export and response import for snarkjs ceremonies on BLS12-381"
+description = "Native powers-of-tau contribution, challenge export, response import and phase 2 preparation for snarkjs ceremonies on BLS12-381"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -16,6 +16,11 @@ libc = "0.2.191"
 getrandom = "0.4.4"
 # field arithmetic of the device code; its build script tells ours where the headers are
 sppark = { version = "0.1.16", optional = true }
+
+# the check of a prepared file; with the `gpu` feature it can use the GPU
+[[bin]]
+name = "lagrange-check"
+path = "tools/lagrange-check/main.rs"
 
 [features]
 # the CUDA backend: needs nvcc and the CUDA runtime
