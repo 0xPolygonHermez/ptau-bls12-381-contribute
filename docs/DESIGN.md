@@ -190,10 +190,10 @@ used, as a contribution is.
 
 ### The check of a prepared file
 
-`snarkjs powersoftau verify` holds a whole size in memory. `tools/lagrange-check` makes the
-same comparison in bounded memory. It is a program of its own, with blst as its only
-dependency and no code of ptau-native, so that an error of one is not an error of the
-other.
+`snarkjs powersoftau verify` holds a whole size in memory. `lagrange-check`
+(`tools/lagrange-check/main.rs`, the second program of the package) makes the same
+comparison in bounded memory, as a first check that is fast enough to run after every
+preparation. It does not replace the verification of snarkjs.
 
 For the `n` points `T_i` of a size, its Lagrange points `L_u` and any number `c`,
 
@@ -207,6 +207,15 @@ sides are different polynomials in `c` of degree below `n`, and they agree for f
 probability below `n / 2^248`. The argument needs every point in the group of order `r`:
 the program validates every point of sections 2 to 5 and 12 to 15, and refuses the point
 at infinity.
+
+On the CPU the program uses blst alone, with its own decoding of the file, and no code of
+ptau-native: an error of one is not an error of the other. Each side is then a
+multi-scalar multiplication of blst. With `--gpu` each side is a sum of products that the
+GPU computes with the code of a contribution (`Device::apply`), which validates each point
+as it multiplies it. The CPU adds the products, and as in a contribution it computes one
+product in 1024 again, from a random first one, and validates its point
+([The spot check](#the-spot-check)). A GPU that fails makes the two sides differ; the spot
+check is there for a failure that would make them agree.
 
 It compares the new sections with the points of the same file and reads nothing else. That
 sections 2 to 7 are those of the ceremony is for `snarkjs powersoftau verify` to say, on
@@ -437,9 +446,11 @@ The files:
   sum that defines the Lagrange points and, on the GPU, with points at infinity, equal and
   opposite points, numbers above `r` and points outside the subgroup. Those of
   `src/prepare_phase2.rs` make the engine fail at each of its calls.
-- **The checker.** `tools/lagrange-check/tests/check.rs` runs the program on the prepared
-  files of `tests/ptau` and on copies of them with points exchanged, replaced, made not
-  valid or missing.
+- **The checker.** `tests/lagrange_check.rs` runs `lagrange-check` on the prepared files
+  of `tests/ptau` and on copies of them with points exchanged, replaced, made not valid or
+  missing, on the CPU and with `--gpu`, and with `--gpu` where no GPU is to be found. The
+  unit tests of `tools/lagrange-check/main.rs` give its spot check products that are wrong
+  and points that are not valid.
 - **Secrets.** `tests/residue.rs` searches the memory of the process for 8 consecutive
   bytes of any secret after a contribution, and `tests/gpu.rs` reads back the host buffer,
   the buffer on the GPU and the memory of the GPU threads, and searches every readable

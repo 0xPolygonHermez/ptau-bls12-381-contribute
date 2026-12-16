@@ -17,11 +17,11 @@ const P: [u8; 48] = [
 
 /// A file of the repository: prepared files made by snarkjs, of powers 1 and 3.
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ptau").join(name)).unwrap()
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ptau").join(name)).unwrap()
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("check-{name}"));
+fn scratch(name: &str, with: &[&str]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lagrange-check-{name}{}", with.concat()));
     let _ = std::fs::remove_dir_all(&dir); // what a failed run left
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -32,6 +32,11 @@ fn check(dir: &Path, bytes: &[u8], more: &[&str]) -> Output {
     let path = dir.join("file.ptau");
     std::fs::write(&path, bytes).unwrap();
     Command::new(PROGRAM).arg(&path).args(more).stdin(Stdio::null()).output().unwrap()
+}
+
+/// `more` after the arguments of the variant of the test.
+fn all<'a>(with: &[&'a str], more: &[&'a str]) -> Vec<&'a str> {
+    [with, more].concat()
 }
 
 /// Where the content of each section starts.
@@ -159,11 +164,22 @@ fn outside_the_group() -> [u8; G1] {
 
 #[test]
 fn the_prepared_files_of_snarkjs_pass() {
-    let dir = scratch("pass");
+    the_prepared_files_of_snarkjs_pass_with(&[]);
+}
+
+/// The same with the products made by the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn the_prepared_files_of_snarkjs_pass_with_the_gpu() {
+    the_prepared_files_of_snarkjs_pass_with(&["--gpu"]);
+}
+
+fn the_prepared_files_of_snarkjs_pass_with(with: &[&str]) {
+    let dir = scratch("pass", with);
     for (name, power) in [("p01_0001_prepared.ptau", 1), ("p03_0001_prepared.ptau", 3), ("p03_beacon_prepared.ptau", 3), ("p03_chained_imported_prepared.ptau", 3)] {
         // whatever the number of points taken at a time and the number of threads that share them
         for more in [&[][..], &["0", "1"], &["0", "3", "1"], &["0", "8", "1"], &["0", "5", "2"], &["0", "16", "3"], &["0", "4194304", "1"]] {
-            let out = check(&dir, &fixture(name), more);
+            let out = check(&dir, &fixture(name), &all(with, more));
             let (lines, code) = said(&out);
             assert_eq!(code, Some(0), "{name} {more:?}: {lines:?} {}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(lines.last().unwrap(), "Lagrange sections ok", "{name}");
@@ -173,7 +189,7 @@ fn the_prepared_files_of_snarkjs_pass() {
         }
     }
     // from a size on: the sizes below it are not looked at
-    let out = check(&dir, &fixture("p03_0001_prepared.ptau"), &["3"]);
+    let out = check(&dir, &fixture("p03_0001_prepared.ptau"), &all(with, &["3"]));
     let (lines, code) = said(&out);
     assert_eq!(code, Some(0));
     assert_eq!(lines.iter().filter(|line| line.contains(": ok (")).count(), 5, "{lines:?}");
@@ -182,7 +198,18 @@ fn the_prepared_files_of_snarkjs_pass() {
 
 #[test]
 fn a_changed_lagrange_point_is_found() {
-    let dir = scratch("lagrange");
+    a_changed_lagrange_point_is_found_with(&[]);
+}
+
+/// The same with the products made by the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_changed_lagrange_point_is_found_with_the_gpu() {
+    a_changed_lagrange_point_is_found_with(&["--gpu"]);
+}
+
+fn a_changed_lagrange_point_is_found_with(with: &[&str]) {
+    let dir = scratch("lagrange", with);
     let good = fixture("p03_0001_prepared.ptau");
     let at = sections(&good);
     let one = |name: &'static str, k: u32| BTreeMap::from([(name, vec![k])]);
@@ -191,7 +218,7 @@ fn a_changed_lagrange_point_is_found() {
     for (section, name, bytes, k) in [(12, "tauG1", G1, 2), (12, "tauG1", G1, 4), (13, "tauG2", G2, 3), (14, "alphaTauG1", G1, 1), (15, "betaTauG1", G1, 3)] {
         let mut file = good.clone();
         swap(&mut file, lagrange(at[&section], k, 0, bytes), lagrange(at[&section], k, 1, bytes), bytes);
-        let (lines, code) = said(&check(&dir, &file, &[]));
+        let (lines, code) = said(&check(&dir, &file, with));
         assert_eq!(code, Some(1), "{name} 2^{k}: {lines:?}");
         assert_eq!(all_refused(&lines), one(name, k), "{lines:?}");
         assert_eq!(lines.last().unwrap(), "LAGRANGE SECTIONS NOT VALID");
@@ -201,46 +228,57 @@ fn a_changed_lagrange_point_is_found() {
     for more in [&["0", "4194304", "1"][..], &["0", "5", "1"], &["0", "16", "2"]] {
         let mut file = good.clone();
         swap(&mut file, lagrange(at[&12], 4, 14, G1), lagrange(at[&12], 4, 15, G1), G1);
-        let (lines, code) = said(&check(&dir, &file, more));
+        let (lines, code) = said(&check(&dir, &file, &all(with, more)));
         assert_eq!((code, all_refused(&lines)), (Some(1), one("tauG1", 4)), "{more:?}: {lines:?}");
     }
 
     // the opposite point
     let mut file = good.clone();
     negate(&mut file, lagrange(at[&14], 2, 3, G1) + 48);
-    let (lines, code) = said(&check(&dir, &file, &[]));
+    let (lines, code) = said(&check(&dir, &file, with));
     assert_eq!((code, all_refused(&lines)), (Some(1), one("alphaTauG1", 2)), "{lines:?}");
 
     // another point of the group: the one of another size
     let mut file = good.clone();
     file.copy_within(lagrange(at[&15], 3, 5, G1)..lagrange(at[&15], 3, 6, G1), lagrange(at[&15], 0, 0, G1));
-    let (lines, code) = said(&check(&dir, &file, &[]));
+    let (lines, code) = said(&check(&dir, &file, with));
     assert_eq!((code, all_refused(&lines)), (Some(1), one("betaTauG1", 0)), "{lines:?}");
 
     // a size that is not looked at is not found
     let mut file = good.clone();
     swap(&mut file, lagrange(at[&12], 2, 0, G1), lagrange(at[&12], 2, 1, G1), G1);
-    let (lines, code) = said(&check(&dir, &file, &["3"]));
+    let (lines, code) = said(&check(&dir, &file, &all(with, &["3"])));
     assert_eq!((code, all_refused(&lines)), (Some(0), BTreeMap::new()), "{lines:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_changed_point_of_the_ceremony_is_found() {
-    let dir = scratch("ceremony");
+    a_changed_point_of_the_ceremony_is_found_with(&[]);
+}
+
+/// The same with the products made by the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_changed_point_of_the_ceremony_is_found_with_the_gpu() {
+    a_changed_point_of_the_ceremony_is_found_with(&["--gpu"]);
+}
+
+fn a_changed_point_of_the_ceremony_is_found_with(with: &[&str]) {
+    let dir = scratch("ceremony", with);
     let good = fixture("p03_0001_prepared.ptau");
     let at = sections(&good);
     // the points 1 and 2 of tauG2, one for the other: every size that has both, and the size 2,
     // which has the first only
     let mut file = good.clone();
     swap(&mut file, at[&3] + G2, at[&3] + 2 * G2, G2);
-    let (lines, code) = said(&check(&dir, &file, &[]));
+    let (lines, code) = said(&check(&dir, &file, with));
     assert_eq!((code, all_refused(&lines)), (Some(1), BTreeMap::from([("tauG2", vec![3, 2, 1])])), "{lines:?}");
     // the last point of tauG1 is in its largest size only
     for more in [&[][..], &["0", "4194304", "1"], &["0", "6", "1"]] {
         let mut file = good.clone();
         negate(&mut file, at[&2] + 14 * G1 + 48);
-        let (lines, code) = said(&check(&dir, &file, more));
+        let (lines, code) = said(&check(&dir, &file, &all(with, more)));
         assert_eq!((code, all_refused(&lines)), (Some(1), BTreeMap::from([("tauG1", vec![4])])), "{more:?}: {lines:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -248,11 +286,22 @@ fn a_changed_point_of_the_ceremony_is_found() {
 
 #[test]
 fn a_point_that_is_not_valid_is_an_error() {
-    let dir = scratch("invalid");
+    a_point_that_is_not_valid_is_an_error_with(&[]);
+}
+
+/// The same with the products made by the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_point_that_is_not_valid_is_an_error_with_the_gpu() {
+    a_point_that_is_not_valid_is_an_error_with(&["--gpu"]);
+}
+
+fn a_point_that_is_not_valid_is_an_error_with(with: &[&str]) {
+    let dir = scratch("invalid", with);
     let good = fixture("p03_0001_prepared.ptau");
     let at = sections(&good);
     let error = |file: &[u8]| {
-        let out = check(&dir, file, &[]);
+        let out = check(&dir, file, with);
         assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
         assert!(!String::from_utf8_lossy(&out.stdout).contains("Lagrange sections ok"));
         String::from_utf8(out.stderr).unwrap()
@@ -297,15 +346,43 @@ fn a_point_that_is_not_valid_is_an_error() {
     let mut file = good.clone();
     file[lagrange(at[&13], 0, 0, G2) + 48..][..48].copy_from_slice(&P);
     assert_eq!(error(&file), "error: tauG2, size 2^0: point 0: a coordinate is not smaller than p\n");
+
+    // a few points at a time: the place is still that of the point in its list
+    let few = |file: &[u8]| {
+        let out = check(&dir, file, &all(with, &["0", "3", "2"]));
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let outside = outside_the_group();
+    let mut file = good.clone();
+    file[lagrange(at[&12], 3, 7, G1)..][..G1].copy_from_slice(&outside);
+    assert_eq!(few(&file), "error: tauG1, size 2^3: point 7: a point is not in the group\n");
+    let mut file = good.clone();
+    file[at[&4] + 5 * G1..][..G1].copy_from_slice(&outside);
+    assert_eq!(few(&file), "error: alphaTauG1: point 5: a point is not in the group\n");
+    let mut file = good.clone();
+    file[at[&3] + 6 * G2..][..G2].copy_from_slice(&outside_the_group_g2());
+    assert_eq!(few(&file), "error: tauG2: point 6: a point is not in the group\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_file_that_is_not_a_prepared_file_is_an_error() {
-    let dir = scratch("file");
+    a_file_that_is_not_a_prepared_file_is_an_error_with(&[]);
+}
+
+/// The same with the products made by the GPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_file_that_is_not_a_prepared_file_is_an_error_with_the_gpu() {
+    a_file_that_is_not_a_prepared_file_is_an_error_with(&["--gpu"]);
+}
+
+fn a_file_that_is_not_a_prepared_file_is_an_error_with(with: &[&str]) {
+    let dir = scratch("file", with);
     let good = fixture("p03_0001_prepared.ptau");
     let error = |file: &[u8], more: &[&str]| {
-        let out = check(&dir, file, more);
+        let out = check(&dir, file, &all(with, more));
         assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
         String::from_utf8(out.stderr).unwrap()
     };
@@ -313,7 +390,7 @@ fn a_file_that_is_not_a_prepared_file_is_an_error() {
     assert!(error(&good[..good.len() - 1], &[]).contains("does not fit in the file"));
     assert!(error(&good[..11], &[]).starts_with("error: "));
     assert_eq!(error(b"zkey\x01\x00\x00\x00\x00\x00\x00\x00", &[]), "error: not a .ptau file\n");
-    assert_eq!(error(&good, &["0", "0"]), "error: the number of points at a time is zero\n");
+    assert_eq!(error(&good, &["0", "0"]), "error: the number of points at a time is zero or does not fit in 32 bits\n");
     assert_eq!(error(&good, &["0", "8", "0"]), "error: the number of threads is not a positive number\n");
     // a Lagrange section with one point less: the last section of the file, and the first
     let at = sections(&good);
@@ -334,5 +411,32 @@ fn a_file_that_is_not_a_prepared_file_is_an_error() {
     let out = Command::new(PROGRAM).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8(out.stderr).unwrap().starts_with("error: usage: lagrange-check <prepared.ptau>"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--gpu` is the device or nothing: with no device to open it is an error, and the CPU does
+/// not take its place.
+#[cfg(feature = "gpu")]
+#[test]
+fn without_a_device_the_gpu_option_is_an_error() {
+    let dir = scratch("no-device", &[]);
+    let path = dir.join("file.ptau");
+    std::fs::write(&path, fixture("p03_0001_prepared.ptau")).unwrap();
+    let out = Command::new(PROGRAM).arg(&path).arg("--gpu").env("CUDA_VISIBLE_DEVICES", "").stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8(out.stderr).unwrap().starts_with("error: GPU: "));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without the GPU backend `--gpu` is an error too.
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn without_the_gpu_backend_the_gpu_option_is_an_error() {
+    let dir = scratch("no-backend", &[]);
+    let out = check(&dir, &fixture("p03_0001_prepared.ptau"), &["--gpu"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "error: this program was built without the GPU backend (build it with `--features gpu`)\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
