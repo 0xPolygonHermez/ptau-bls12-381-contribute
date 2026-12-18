@@ -108,10 +108,8 @@ the response is a contribution ([Imported responses](#imported-responses)).
 The same holds for the file of `powersoftau prepare phase2`. With `--gpu`, the program does
 not compute again what the GPU returns: `snarkjs powersoftau verify` checks the new
 sections against the points of the ceremony, and the file is to be used only after it.
-For a prepared file that verification needs memory that grows with the power: more than
-the 62 GB of the machine of the figures at power 26 ([Time](#time)). `lagrange-check`, the
-second program of this repository, gives a first answer sooner and in bounded memory
-([Checking a prepared file](#checking-a-prepared-file)); it does not replace that
+`lagrange-check`, the second program of this repository, checks the new sections with code
+of its own ([Checking a prepared file](#checking-a-prepared-file)); it does not replace that
 verification.
 
 ## Hardware requirements
@@ -263,10 +261,11 @@ old file first.
 
 ### Checking a prepared file
 
-`snarkjs powersoftau verify` verifies a prepared file as it does any other. For the new
-sections it holds each size in memory, which at the larger powers is more than most
-machines have ([Time](#time)). `lagrange-check` checks the new sections alone, in bounded
-memory and, with `--gpu`, in much less time. It is built with ptau-native:
+`snarkjs powersoftau verify` verifies a prepared file as it does any other. Use snarkjs
+0.8.1 or later: earlier versions hold each size of the new sections in memory, which at the
+larger powers is more than most machines have ([Time](#time)). `lagrange-check` checks the
+new sections alone, in bounded memory and with code of its own. It is built with
+ptau-native:
 
 ```sh
 target/release/lagrange-check pot_final.ptau --gpu
@@ -282,10 +281,10 @@ Without `--gpu` it uses blst alone and no code of ptau-native. With `--gpu` the 
 multiplies and validates the points, with the code of a contribution, and the CPU adds the
 products and computes one in 1024 again.
 
-It is a first check, and it does not verify the ceremony. A prepared file is to be used
-after `snarkjs powersoftau verify` has accepted it. Where that cannot run on the prepared
-file, verify the file that is prepared, and compare it with the start of the prepared file,
-which repeats its bytes but for the count of sections:
+It is a second check, and it does not verify the ceremony. A prepared file is to be used
+after `snarkjs powersoftau verify` has accepted it. Where a snarkjs before 0.8.1 cannot run
+on the prepared file, verify the file that is prepared, and compare it with the start of the
+prepared file, which repeats its bytes but for the count of sections:
 
 ```sh
 cmp <(tail -c +13 pot_beacon.ptau) <(tail -c +13 pot_final.ptau | head -c $(( $(wc -c < pot_beacon.ptau) - 12 )))
@@ -350,11 +349,13 @@ about `p 2^p` multiplications of a point. The run at power 28 was made on a seco
 with the same processor, GPU and memory, for lack of disk on the first. From the figure at
 power 18, snarkjs would take about 12 days at power 28 (estimate).
 
-`snarkjs powersoftau verify` took 34 minutes at power 28 on this machine. It does not
-depend on the command that made the contribution. On a prepared file it also checks the new
-sections, and for that it holds each size in memory: it took 380 s and 17.6 GB at power 23
-and 809 s and 30.6 GB at power 24. At power 26 it took 5,351 s (1 h 29 min 11 s) on the
-second machine, with all its memory and 35.6 GB of a swap file. At that power node needs
+`snarkjs powersoftau verify` does not depend on the command that made the contribution. At
+power 28, on the second machine, snarkjs 0.8.1 took 494 s (8 min 14 s) on a file of the
+ceremony and 2,241 s (37 min 21 s) on the prepared file, where it also checks the new
+sections, with 6.5 GB of memory in both. snarkjs 0.8.0 took 34 minutes on a file of the
+ceremony, and on a prepared file it holds each size in memory: it took 380 s and 17.6 GB at
+power 23 and 809 s and 30.6 GB at power 24. At power 26 it took 5,351 s (1 h 29 min 11 s)
+on the second machine, with all its memory and 35.6 GB of a swap file, and node needed
 more memory of its own than its default: it was run with
 `node --max-old-space-size=32000`, and without the option it stopped with
 `JavaScript heap out of memory`.
@@ -366,10 +367,8 @@ it took 2,526 s (42 min 6 s) with `--gpu` and 11,954 s (3 h 19 min 14 s) without
 
 Every ptau-native file behind these figures was accepted by `snarkjs powersoftau verify`
 (the response files after `powersoftau import response`), or is byte-identical to one that
-was, but for the prepared files of power 28. The challenge file, the imported `.ptau`
-file and the prepared file of power 18 are those that snarkjs wrote from the same input.
-The prepared files of power 28 were checked with `lagrange-check`
-([Checking a prepared file](#checking-a-prepared-file)).
+was. The challenge file, the imported `.ptau` file and the prepared file of power 18 are
+those that snarkjs wrote from the same input.
 
 ## Secrets
 
@@ -466,11 +465,9 @@ cargo test --test residue              # the search for secrets, in the debug pr
   imported `.ptau` file, on the CPU and on the GPU, are those of snarkjs; at power 13, a
   chain that mixes contributions of ptau-native and of snarkjs.
   `snarkjs powersoftau verify` accepts each `.ptau` file and lists the hashes that
-  ptau-native printed. At powers 23, 24 and 26, a file prepared with `--gpu`, which
-  `snarkjs powersoftau verify` accepts; at power 18 it is the file that snarkjs prepares.
-  At powers 26 and 28, a file prepared with `--gpu`, which `lagrange-check` accepts: at
-  power 28 `snarkjs powersoftau verify` needs more memory than these machines have
-  ([Time](#time)).
+  ptau-native printed. At powers 23, 24, 26 and 28, a file prepared with `--gpu`, which
+  `snarkjs powersoftau verify` accepts (snarkjs 0.8.1 at power 28); at power 18 it is the
+  file that snarkjs prepares. At powers 26 and 28 `lagrange-check` accepts it too.
 - **The checker.** `lagrange-check` must accept the prepared files of snarkjs, whatever the
   number of points it takes at a time, and refuse a file with a Lagrange point or a point
   of the ceremony changed, with a point that is not valid, or with a section of another
@@ -480,9 +477,7 @@ cargo test --test residue              # the search for secrets, in the debug pr
 
 ## Limits
 
-- BLS12-381 only, powers 1 to 28. `snarkjs powersoftau verify` has verified the file of
-  `powersoftau prepare phase2` up to power 26: at power 28 it was checked with
-  `lagrange-check` alone.
+- BLS12-381 only, powers 1 to 28.
 - No verification ([Status](#status)) and no beacon.
 - `powersoftau prepare phase2` refuses a file cut to a smaller power than its ceremony.
 - Stricter than snarkjs on input. A contribution refuses a file with the point at infinity,

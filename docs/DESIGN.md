@@ -184,16 +184,16 @@ table of the first 15 multiples of the point. The numbers are public, so nothing
 to be erased, and no memory is locked.
 
 Nothing that the GPU returns is computed again on the CPU. A preparation has no secret, and
-anyone can check its result: `snarkjs powersoftau verify` compares every size of sections
-12 to 15 with the points of sections 2 to 5. A prepared file is to be verified before it is
-used, as a contribution is.
+anyone can check its result: `snarkjs powersoftau verify` checks every size of sections
+12 to 15 against the points of sections 2 to 5. A prepared file is to be verified before it
+is used, as a contribution is.
 
 ### The check of a prepared file
 
-`snarkjs powersoftau verify` holds a whole size in memory. `lagrange-check`
-(`tools/lagrange-check/main.rs`, the second program of the package) makes the same
-comparison in bounded memory, as a first check that is fast enough to run after every
-preparation. It does not replace the verification of snarkjs.
+Before its version 0.8.1, `snarkjs powersoftau verify` held a whole size in memory.
+`lagrange-check` (`tools/lagrange-check/main.rs`, the second program of the package)
+compares each size with the points of sections 2 to 5 in bounded memory, with code of its
+own. It does not replace the verification of snarkjs.
 
 For the `n` points `T_i` of a size, its Lagrange points `L_u` and any number `c`,
 
